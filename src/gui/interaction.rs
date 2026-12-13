@@ -1,10 +1,10 @@
 use super::{
     components::*,
-    state::{Action, Menu, Workspace},
+    state::{Action, Menu, Tab, Workspace},
 };
 use gpui::{
     Bounds, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollEvent, ScrollHandle, Window, canvas, div, point, prelude::*, px, rgb, rgba,
+    ScrollEvent, ScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 use ocr_rs::{Quad, locale::tr};
 use std::{cell::Cell, rc::Rc};
@@ -19,7 +19,6 @@ pub enum Pane {
 pub struct Interaction {
     pub paper: Rc<Cell<Bounds<Pixels>>>,
     pub selection: Option<Quad>,
-    pub result_size: (f32, f32),
     start: Option<[f32; 2]>,
     scrollbar: Option<ThumbDrag>,
 }
@@ -89,7 +88,31 @@ fn adjust(handle: &ScrollHandle, horizontal: bool, new: f32) {
     handle.set_offset(offset);
 }
 
+// Let the viewport supply the minimum size. A fixed viewport-sized child
+// can overflow by a pixel after DPI snapping. Only add gutters on axes
+// where the paper itself requires scrolling.
+pub(super) fn paper_frame(w: f32, h: f32, width: f32, height: f32) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size_full()
+        .when(w > width, |d| d.min_w(px(w + 40.)))
+        .when(h > height, |d| d.min_h(px(h + 40.)))
+}
+
 impl Workspace {
+    pub(super) fn sync_scroll(&self, source: Pane) {
+        if self.tab != Tab::Html || self.page().is_none() || self.preview.is_none() {
+            return;
+        }
+        let other = match source {
+            Pane::Original => &self.result_scroll,
+            Pane::Results => &self.preview_scroll,
+        };
+        other.set_offset(self.scroll_handle(source).offset());
+    }
+
     fn scroll_handle(&self, pane: Pane) -> &ScrollHandle {
         match pane {
             Pane::Original => &self.preview_scroll,
@@ -101,6 +124,7 @@ impl Workspace {
         &self,
         content: impl IntoElement,
         pane: Pane,
+        horizontal_overflow: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let pal = self.ui.theme.palette();
@@ -114,6 +138,9 @@ impl Workspace {
             .overflow_hidden()
             .child(content);
         for horizontal in [false, true] {
+            if horizontal && !horizontal_overflow {
+                continue;
+            }
             let handle = self.scroll_handle(pane).clone();
             let key = match (pane, horizontal) {
                 (Pane::Original, true) => "source-x",
@@ -183,6 +210,7 @@ impl Workspace {
                                 -(pointer - metrics.thumb * 0.5) * metrics.factor,
                             );
                         }
+                        s.sync_scroll(pane);
                         s.interaction.scrollbar = Some(ThumbDrag {
                             pane,
                             horizontal,
@@ -237,6 +265,7 @@ impl Workspace {
                 drag.horizontal,
                 drag.start - delta * drag.ratio,
             );
+            self.sync_scroll(drag.pane);
             cx.notify();
         } else if let Some(start) = self.interaction.start
             && let Some(end) = self.paper_position(e.position)
@@ -343,7 +372,13 @@ impl Workspace {
             ))
     }
 
-    pub fn wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn wheel(
+        &mut self,
+        pane: Pane,
+        ev: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if ev.modifiers.control {
             self.act(
                 Action::Zoom(if ev.delta.pixel_delta(px(16.)).y > px(0.) {
@@ -355,27 +390,10 @@ impl Workspace {
                 cx,
             );
             cx.stop_propagation();
+        } else {
+            self.sync_scroll(pane);
         }
         cx.notify();
-    }
-
-    pub fn center_result(&self, i: usize) {
-        let (w, h) = self.interaction.result_size;
-        let Some(page) = self.page() else {
-            return;
-        };
-        let Some(block) = page.blocks.get(i) else {
-            return;
-        };
-        let [x, y] = block.quad.point(0.5, 0.5);
-        let handle = &self.result_scroll;
-        let area = handle.bounds().size;
-        let max = handle.max_offset();
-        let x =
-            px((x / page.width as f32 * w + 20. - f32::from(area.width) * 0.5).max(0.)).min(max.x);
-        let y = px((y / page.height as f32 * h + 20. - f32::from(area.height) * 0.5).max(0.))
-            .min(max.y);
-        handle.set_offset(point(-x, -y));
     }
 }
 

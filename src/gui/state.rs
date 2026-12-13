@@ -567,11 +567,9 @@ impl Workspace {
 
     fn select_block(&mut self, i: usize, from_image: bool) {
         self.selected_block = Some(i);
-        if from_image {
+        if from_image && self.tab != Tab::Html {
             if self.tab == Tab::Blocks {
                 self.result_scroll.scroll_to_item(i);
-            } else if self.tab == Tab::Html {
-                self.center_result(i);
             }
         } else if let Some(page) = self.page()
             && let Some(b) = page.blocks.get(i)

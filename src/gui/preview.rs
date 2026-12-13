@@ -443,20 +443,15 @@ impl Workspace {
             .min_h(px(0.))
             .overflow_scroll()
             .track_scroll(&self.preview_scroll)
-            .on_scroll(cx.listener(Workspace::wheel))
+            .on_scroll(cx.listener(|s, e, w, cx| s.wheel(Pane::Original, e, w, cx)))
             .bg(rgb(pal.backdrop))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(w.max(vw) + 40.))
-                    .h(px(h.max(vh) + 40.))
+                super::interaction::paper_frame(w, h, width - 1., height)
                     .child(self.paper(w, h, cx)),
             );
         panel
             .relative()
-            .child(self.with_scrollbars(scroll, Pane::Original, cx))
+            .child(self.with_scrollbars(scroll, Pane::Original, w > width - 1., cx))
             .when(
                 self.interaction.selection.is_some() && !self.interaction.selecting(),
                 |p| p.child(self.selection_toolbar(cx)),

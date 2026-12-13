@@ -381,7 +381,12 @@ impl Workspace {
                     d.child(self.positioned(width, height, cx))
                 } else {
                     let body = self.result_rows(width, cx);
-                    d.child(self.with_scrollbars(body, super::interaction::Pane::Results, cx))
+                    d.child(self.with_scrollbars(
+                        body,
+                        super::interaction::Pane::Results,
+                        false,
+                        cx,
+                    ))
                 }
             })
             .when(!has_page, |d| d.child(self.empty_results(cx)))

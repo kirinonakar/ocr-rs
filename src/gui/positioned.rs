@@ -182,7 +182,12 @@ impl Workspace {
         } else {
             self.zoom as f32 / 100.
         };
-        let (w, h) = ((sw * scale).round().max(1.), (sh * scale).round().max(1.));
+        // Preview and recognized pages may use different raster DPIs.
+        let (w, h) = if self.preview.is_some() {
+            self.preview_size
+        } else {
+            ((sw * scale).round().max(1.), (sh * scale).round().max(1.))
+        };
         let (sx, sy) = (w / sw, h / sh);
         let mut paper = div()
             .relative()
@@ -261,24 +266,15 @@ impl Workspace {
                 .size_full(),
             )
             .children(clicks);
-        self.interaction.result_size = (w, h);
         let content = div()
             .id("positioned")
             .flex_1()
             .min_h(px(0.))
             .overflow_scroll()
             .track_scroll(&self.result_scroll)
-            .on_scroll(cx.listener(Workspace::wheel))
+            .on_scroll(cx.listener(|s, e, w, cx| s.wheel(Pane::Results, e, w, cx)))
             .bg(rgb(pal.backdrop))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(w.max(vw) + 40.))
-                    .h(px(h.max(vh) + 40.))
-                    .child(paper),
-            );
-        self.with_scrollbars(content, Pane::Results, cx)
+            .child(super::interaction::paper_frame(w, h, width, height).child(paper));
+        self.with_scrollbars(content, Pane::Results, w > width, cx)
     }
 }

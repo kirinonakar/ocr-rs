@@ -11,7 +11,7 @@ pub const TOOLBAR: f32 = 64.;
 pub const HEAD: f32 = 52.;
 pub const FOOT: f32 = 33.;
 pub const TABS: f32 = 43.;
-pub const SPLIT: f32 = 0.535;
+pub const SPLIT: f32 = 0.5;
 
 pub fn mode_name(mode: Mode) -> &'static str {
     match mode {
@@ -344,7 +344,12 @@ impl Render for Workspace {
         let w = f32::from(size.width);
         let h = f32::from(size.height);
         let tabs = if self.entries.is_empty() { 0. } else { TABS };
-        let left = (w * SPLIT).round();
+        // The original pane includes the one-pixel divider.
+        let left = (w + 1.) * SPLIT;
+        if self.tab == Tab::Html && self.page().is_some() {
+            // Also restore alignment after changing tabs or finishing OCR.
+            self.result_scroll.set_offset(self.preview_scroll.offset());
+        }
         let height = h - TOOLBAR - FOOT - tabs - HEAD;
         let original = self.preview_panel(left, height, cx);
         let results = self.results_panel(w - left, height, cx);

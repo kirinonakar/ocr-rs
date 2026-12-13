@@ -165,6 +165,8 @@ fn render_recognized_page() -> Result<()> {
     render(&mut cx, handle, "results")?;
     handle.update(&mut cx, |s, w, cx| {
         assert_eq!(s.tab, Tab::Html);
+        assert_eq!(s.preview_scroll.max_offset().x, px(0.));
+        assert_eq!(s.result_scroll.max_offset().x, px(0.));
         assert!(s.backend.is_some());
         s.act(Action::View(Tab::Blocks), w, cx);
         s.act(Action::SelectBlock(3, true), w, cx)
@@ -246,9 +248,52 @@ fn render_recognized_page() -> Result<()> {
     )?;
     drag(&mut cx, handle, vertical, vertical + point(px(0.), px(92.)))?;
     render(&mut cx, handle, "scrolled")?;
-    handle.update(&mut cx, |s, w, cx| {
+    let (right, before) = handle.update(&mut cx, |s, _, _| {
         let offset = s.preview_scroll.offset();
+        assert_eq!(offset, s.result_scroll.offset());
+        (s.result_scroll.bounds(), offset)
+    })?;
+    let at = point(right.right() - px(6.), right.top() + px(108.));
+    drag(&mut cx, handle, at, at + point(px(0.), px(38.)))?;
+    render(&mut cx, handle, "scroll-right")?;
+    let after = handle.update(&mut cx, |s, _, _| {
+        assert_eq!(s.preview_scroll.offset(), s.result_scroll.offset());
+        assert!(s.preview_scroll.offset().y < before.y);
+        s.preview_scroll.offset()
+    })?;
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.dispatch_event(
+            PlatformInput::Scroll(gpui::ScrollEvent {
+                position: right.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(32.), px(0.))),
+                ..Default::default()
+            }),
+            cx,
+        );
+    })?;
+    render(&mut cx, handle, "wheel-right")?;
+    handle.update(&mut cx, |s, _, _| {
+        let offset = s.preview_scroll.offset();
+        assert_eq!(offset, s.result_scroll.offset());
         assert!(offset.x < px(0.) && offset.y < px(0.), "{offset:?}");
+        assert!(offset.x > after.x, "{offset:?} vs {after:?}");
+        // At 50% the page is 670px wide and fits, even though extra
+        // gutters would overflow the 684px panel. Only Y can scroll.
+        s.zoom = 50;
+    })?;
+    render(&mut cx, handle, "vertical-only")?;
+    handle.update(&mut cx, |s, w, cx| {
+        for pane in [&s.preview_scroll, &s.result_scroll] {
+            assert_eq!(pane.max_offset().x, px(0.));
+            assert!(pane.max_offset().y > px(0.));
+        }
+        s.act(Action::Fit, w, cx);
+    })?;
+    render(&mut cx, handle, "fit-again")?;
+    handle.update(&mut cx, |s, w, cx| {
+        for pane in [&s.preview_scroll, &s.result_scroll] {
+            assert_eq!(pane.offset(), point(px(0.), px(0.)));
+        }
         s.act(Action::Run, w, cx);
         assert!(s.busy.is_none());
         s.discover(vec![PathBuf::from("tmp/fixtures/table.png")], cx);
