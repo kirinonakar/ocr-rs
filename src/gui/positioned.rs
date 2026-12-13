@@ -71,7 +71,15 @@ fn spans_for(line: &Line, bold: bool, spans: &mut Vec<Span>) {
         for (_, c, q) in line.characters() {
             if !c.is_whitespace() && !c.is_control() {
                 spans.push(Span {
-                    text: c.to_string().into(),
+                    text: match c {
+                        '…' => '⋮',
+                        'ー' => '丨',
+                        '「' => '﹁',
+                        '」' => '﹂',
+                        _ => c,
+                    }
+                    .to_string()
+                    .into(),
                     bounds: q.bounds(),
                     bold,
                 });
@@ -84,6 +92,71 @@ fn spans_for(line: &Line, bold: bool, spans: &mut Vec<Span>) {
             bold,
         });
     }
+}
+
+fn math_line(paper: &mut Div, line: &Line, formula: bool, sx: f32, sy: f32) -> bool {
+    use ocr_rs::math::{Run, native_runs};
+    let rows = ocr_rs::math::native_rows(&line.text);
+    if rows.len() > 1 {
+        let h = 1. / rows.len() as f32;
+        for (i, text) in rows.into_iter().enumerate() {
+            let nested = Line {
+                text,
+                quad: line.quad.map(Quad::rect(0., i as f32 * h, 1., h)),
+                estimated: true,
+            };
+            if !math_line(paper, &nested, true, sx, sy) {
+                let [l, t, _, b] = nested.quad.bounds();
+                paper.extend([label(nested.text, (b - t) * sy * 0.75, INK_ON_PAPER)
+                    .absolute()
+                    .left(px(l * sx))
+                    .top(px(t * sy))
+                    .into_any_element()]);
+            }
+        }
+        return true;
+    }
+    use unicode_width::UnicodeWidthStr;
+    let parts = native_runs(
+        rows.first().map_or(&line.text, |s| s.as_str()),
+        formula || line.text.contains("\\begin{"),
+    );
+    if !formula && !parts.iter().any(|p| matches!(p, Run::Math(_))) {
+        return false;
+    }
+    let [l, t, r, b] = line.quad.bounds();
+    let height = (b - t) * sy;
+    let mut pieces = Vec::new();
+    for part in parts {
+        let (s, math) = match part {
+            Run::Text(s) => (s, None),
+            Run::Math(s) => (s, Formula::render(s, true)),
+        };
+        let (w, h) = math
+            .as_ref()
+            .map_or((s.width() as f32 * 0.52, 1.0), |m| (m.w / 12., m.h / 12.));
+        pieces.push((s, math, w.max(0.15), h));
+    }
+    let em = ((r - l) * sx / pieces.iter().map(|p| p.2).sum::<f32>())
+        .min(height / pieces.iter().map(|p| p.3).fold(1., f32::max) * 1.12);
+    let mut x = l * sx;
+    for (text, math, width, h) in pieces {
+        let w = width * em;
+        let item = if let Some(math) = math {
+            math.fit(w, h * em, INK_ON_PAPER)
+        } else {
+            label(text.replace('~', " "), em, INK_ON_PAPER)
+                .line_height(px(em))
+                .whitespace_nowrap()
+        };
+        paper.extend([item
+            .absolute()
+            .left(px(x))
+            .top(px(t * sy + (height - h * em) * 0.5))
+            .into_any_element()]);
+        x += w;
+    }
+    true
 }
 
 fn rect(q: Quad, sx: f32, sy: f32) -> Div {
@@ -148,16 +221,6 @@ impl Workspace {
                 .h(px((b - y) * sy))
                 .hover(|d| d.bg(rgba(0x287aff17))),
             );
-            if block.is_formula()
-                && let Some(math) = Formula::render(&block.text, true)
-            {
-                paper = paper.child(rect(block.quad, sx, sy).child(math.fit(
-                    (r - x) * sx,
-                    (b - y) * sy,
-                    INK_ON_PAPER,
-                )));
-                continue;
-            }
             if let Some(grid) = &block.table {
                 for cell in &grid.cells {
                     let bounds = block.quad.map(grid.bounds(cell));
@@ -169,13 +232,17 @@ impl Workspace {
                         .skip(cell.first_line)
                         .take(cell.line_count)
                     {
-                        spans_for(line, cell.row == 0, &mut spans);
+                        if !math_line(&mut paper, line, false, sx, sy) {
+                            spans_for(line, cell.row == 0, &mut spans);
+                        }
                     }
                 }
             } else {
                 let bold = matches!(block.html_tag(), "h1" | "h2");
                 for line in &block.lines {
-                    spans_for(line, bold, &mut spans);
+                    if !math_line(&mut paper, line, block.is_formula(), sx, sy) {
+                        spans_for(line, bold, &mut spans);
+                    }
                 }
             }
         }

@@ -286,7 +286,10 @@ impl Worker {
             .is_none_or(|(loaded, _)| *loaded != key)
         {
             self.engine = None;
-            self.engine = Some((key, Engine::new(&self.assets, key, Mode::Auto, options.max_tokens, control)?));
+            self.engine = Some((
+                key,
+                Engine::new(&self.assets, key, Mode::Auto, options.max_tokens, control)?,
+            ));
         }
         let (_, engine) = self.engine.as_mut().unwrap();
         engine.set_mode(options.mode)?;

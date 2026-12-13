@@ -12,3 +12,4 @@ pub use source::Source;
 mod control;
 pub use assets::Assets;
 pub use control::Control;
+pub mod math;

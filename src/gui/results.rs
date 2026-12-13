@@ -13,7 +13,7 @@ pub(super) fn result_body(pal: Palette, block: &Block) -> Div {
             .map(|s| s.split('\t').collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-        if cols <= 7 && rows.len() <= 80 {
+        if cols <= 12 && rows.len() <= 80 {
             let mut grid = col()
                 .w_full()
                 .rounded(px(6.))
@@ -29,9 +29,19 @@ pub(super) fn result_body(pal: Palette, block: &Block) -> Div {
                     })
                     .when(i > 0, |d| d.border_t_1().border_color(rgb(pal.divider)));
                 for j in 0..cols {
+                    let value = cells.get(j).copied().unwrap_or("");
+                    let cell = row().flex_wrap().children(
+                        ocr_rs::math::runs(value, false)
+                            .into_iter()
+                            .map(|run| match run {
+                                ocr_rs::math::Run::Text(t) => label(t, 13., pal.ink),
+                                ocr_rs::math::Run::Math(t) => {
+                                    super::rich::equation(t, 52., pal, false)
+                                }
+                            }),
+                    );
                     line = line.child(
-                        label(*cells.get(j).unwrap_or(&""), 13., pal.ink)
-                            .flex_1()
+                        cell.flex_1()
                             .min_w(px(0.))
                             .px(px(9.))
                             .py(px(6.))

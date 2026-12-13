@@ -206,7 +206,13 @@ impl Page {
     pub fn markdown(&self) -> String {
         self.blocks
             .iter()
-            .map(|b| b.markdown.as_str())
+            .map(|b| {
+                if b.is_formula() || b.table.is_some() {
+                    b.markdown.clone()
+                } else {
+                    crate::math::markdown(&b.markdown)
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     }

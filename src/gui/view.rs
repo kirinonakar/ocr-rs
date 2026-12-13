@@ -43,6 +43,11 @@ impl Workspace {
             } else {
                 message!("인식 ({pending})", "Run ({pending})")
             }
+        } else if self
+            .current()
+            .is_some_and(|e| e.doc.is_some() && !e.complete())
+        {
+            tr("이어 인식", "Resume").to_owned()
         } else if self.can_save_all() {
             tr("다시 인식", "Run again").to_owned()
         } else {
@@ -207,7 +212,7 @@ impl Workspace {
                         .truncate()
                         .when(selected, |l| l.font_weight(FontWeight::SEMIBOLD)),
                 )
-                .when(entry.doc.is_some(), |t| {
+                .when(entry.complete(), |t| {
                     t.child(icon(Icon::Check, 14., pal.green))
                 })
                 .when(entry.error.is_some(), |t| {

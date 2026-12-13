@@ -283,3 +283,79 @@ fn await_work(cx: &mut HeadlessAppContext, handle: WindowHandle<Workspace>) -> R
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "set OCR_RS_TEST_PDF (three or more pages) and OCR_RS_TEST_IMAGE"]
+fn cancel_resume_and_vertical_layout() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let assets = Assets::new(None)?;
+    let root = tempfile::tempdir()?;
+    let pdf = PathBuf::from(std::env::var_os("OCR_RS_TEST_PDF").unwrap());
+    let image = PathBuf::from(std::env::var_os("OCR_RS_TEST_IMAGE").unwrap());
+    let handle = cx.open_window(size(px(1590.), px(1150.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![pdf], w, cx))
+    })?;
+    cx.simulate_window_scale_factor_change(handle.into(), 1.);
+    await_work(&mut cx, handle)?;
+    for target in 1..=2 {
+        handle.update(&mut cx, |s, w, cx| s.act(Action::Run, w, cx))?;
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            let done = handle.update(&mut cx, |s, w, cx| {
+                let count = s
+                    .current()
+                    .unwrap()
+                    .doc
+                    .as_ref()
+                    .map_or(0, |d| d.pages.len());
+                if count >= target {
+                    s.act(Action::Cancel, w, cx);
+                    true
+                } else {
+                    assert!(s.busy.is_some(), "{}", s.message);
+                    false
+                }
+            })?;
+            if done {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(180));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        await_work(&mut cx, handle)?;
+        handle.update(&mut cx, |s, _, _| {
+            let doc = Arc::make_mut(s.entries[0].doc.as_mut().unwrap());
+            assert_eq!(doc.pages.len(), target);
+            if target == 1 {
+                doc.pages[0].warnings.push("retained".into());
+            } else {
+                assert_eq!(doc.pages[0].warnings.last().unwrap(), "retained");
+                assert_eq!(doc.pages[1].number, 2);
+            }
+        })?;
+    }
+    render(&mut cx, handle, "exam-html")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::View(Tab::Markdown), w, cx)
+    })?;
+    render(&mut cx, handle, "exam-md")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::CloseAll, w, cx);
+        s.act(Action::View(Tab::Html), w, cx);
+        s.discover(vec![image], cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, w, cx| s.act(Action::Run, w, cx))?;
+    await_work(&mut cx, handle)?;
+    render(&mut cx, handle, "vertical-html")?;
+    assert!(handle.update(&mut cx, |s, _, _| {
+        s.page()
+            .unwrap()
+            .blocks
+            .iter()
+            .any(|b| b.kind == "vertical_text" && b.lines.len() > 1)
+    })?);
+    Ok(())
+}

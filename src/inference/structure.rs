@@ -73,6 +73,9 @@ pub(super) fn join_spots(lines: &[Line]) -> String {
 pub(super) fn looks_like_equation(text: &str) -> bool {
     let len = text.chars().count();
     (3..=120).contains(&len)
+        && !text.contains("\\(")
+        && !text.contains("\\[")
+        && !text.chars().any(|c| matches!(c,'가'..='힣'|'ぁ'..='ヿ'))
         && text.contains(['=', '≈', '∑', '∫', '≠', '≤', '≥'])
         && !text.contains(['\n', ':', '。', '?', '&'])
         && !text.contains("==")
@@ -81,32 +84,46 @@ pub(super) fn looks_like_equation(text: &str) -> bool {
             .all(|part| part.chars().filter(|c| c.is_alphabetic()).count() < 12)
 }
 
-pub(super) fn needs_spacing(lines:&[Line],kind:&str)->bool {
-    lines.iter().any(|span|{
-        let letters=span.text.chars().filter(|c| ('가'..='힣').contains(c)).count();
-        !span.text.contains(char::is_whitespace) && (letters>=6 ||
-            (letters>0 && kind.ends_with("_title") && letters>=2))
+pub(super) fn needs_spacing(lines: &[Line], kind: &str) -> bool {
+    lines.iter().any(|span| {
+        let letters = span
+            .text
+            .chars()
+            .filter(|c| ('가'..='힣').contains(c))
+            .count();
+        !span.text.contains(char::is_whitespace)
+            && (letters >= 6 || (letters > 0 && kind.ends_with("_title") && letters >= 2))
     })
 }
 
-pub(super) fn restore_spacing(lines:&mut [Line],direct:&str) {
-    let mut wanted=direct.chars().filter(|c|!c.is_whitespace());
-    let observed=lines.iter().flat_map(|line|line.text.chars()).filter(|c|!c.is_whitespace());
-    if !observed.eq(&mut wanted) {return;}
-    let mut input=direct.chars();
+pub(super) fn restore_spacing(lines: &mut [Line], direct: &str) {
+    let mut wanted = direct.chars().filter(|c| !c.is_whitespace());
+    let observed = lines
+        .iter()
+        .flat_map(|line| line.text.chars())
+        .filter(|c| !c.is_whitespace());
+    if !observed.eq(&mut wanted) {
+        return;
+    }
+    let mut input = direct.chars();
     for line in lines {
-        let mut text=String::new();
-        for _ in line.text.chars().filter(|c|!c.is_whitespace()) {
-            let mut spaced=false;
+        let mut text = String::new();
+        for _ in line.text.chars().filter(|c| !c.is_whitespace()) {
+            let mut spaced = false;
             for ch in input.by_ref() {
-                if ch.is_whitespace(){spaced=true;continue;}
-                if spaced && !text.is_empty() {text.push(' ');}
+                if ch.is_whitespace() {
+                    spaced = true;
+                    continue;
+                }
+                if spaced && !text.is_empty() {
+                    text.push(' ');
+                }
                 text.push(ch);
                 break;
             }
         }
-        if text.split_whitespace().count()>line.text.split_whitespace().count() {
-            line.text=text;
+        if text.split_whitespace().count() > line.text.split_whitespace().count() {
+            line.text = text;
         }
     }
 }
@@ -292,12 +309,12 @@ mod tests {
     const BOUNDS: Quad = Quad([[10., 10.], [210., 10.], [210., 110.], [10., 110.]]);
     #[test]
     fn restore_spaces_only_if_characters_match() {
-        let mut lines=estimate_lines("1.매출현황\n서울과부산",BOUNDS);
-        restore_spacing(&mut lines,"1. 매출 현황 서울과 부산");
-        assert_eq!(lines[0].text,"1. 매출 현황");
-        assert_eq!(lines[1].text,"서울과 부산");
-        restore_spacing(&mut lines,"1. 매출 현 황 서울과 경기도");
-        assert_eq!(lines[1].text,"서울과 부산");
+        let mut lines = estimate_lines("1.매출현황\n서울과부산", BOUNDS);
+        restore_spacing(&mut lines, "1. 매출 현황 서울과 부산");
+        assert_eq!(lines[0].text, "1. 매출 현황");
+        assert_eq!(lines[1].text, "서울과 부산");
+        restore_spacing(&mut lines, "1. 매출 현 황 서울과 경기도");
+        assert_eq!(lines[1].text, "서울과 부산");
     }
     #[test]
     fn transforms_locations_and_handles_delimiters() {

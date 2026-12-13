@@ -10,8 +10,8 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc};
 #[derive(Clone)]
 pub struct Formula {
     svg: Arc<[u8]>,
-    w: f32,
-    h: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 type Cache = HashMap<(String, bool), Option<Formula>>;
@@ -81,6 +81,23 @@ impl Formula {
 }
 
 pub fn equation(tex: &str, width: f32, pal: Palette, display: bool) -> Div {
+    let rows = ocr_rs::math::native_rows(tex);
+    if rows.len() > 1 {
+        return col()
+            .w_full()
+            .children(rows.iter().map(|t| equation(t, width, pal, true)));
+    }
+    let tex = rows.first().map_or(tex, |s| s.as_str());
+    let runs = ocr_rs::math::native_runs(tex, true);
+    if runs.iter().any(|r| matches!(r, ocr_rs::math::Run::Text(_))) {
+        return row()
+            .flex_wrap()
+            .gap(px(3.))
+            .children(runs.into_iter().map(|part| match part {
+                ocr_rs::math::Run::Text(t) => label(t.replace('~', " "), 15., pal.ink),
+                ocr_rs::math::Run::Math(t) => equation(t, width, pal, false),
+            }));
+    }
     if let Some(math) = Formula::render(tex, display) {
         let factor = if display { 1.92 } else { 1.36 };
         let w = (math.w * factor).min(width.max(10.));
@@ -166,6 +183,31 @@ impl Runs {
 /// Keep header levels, line breaks, emphasis, inline code and math. Tables
 /// are rendered from the original cells, including escaped pipes in labels.
 pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
+    if block.kind == "vertical_text" {
+        return label(&block.text, 16., pal.ink).line_height(px(26.));
+    }
+    if !block.is_formula()
+        && block.table.is_none()
+        && (block.markdown.contains("\\(")
+            || block.markdown.contains("\\[")
+            || block.markdown.contains('$'))
+    {
+        return col()
+            .w_full()
+            .gap(px(6.))
+            .children(block.markdown.lines().map(|line| {
+                row().flex_wrap().gap(px(3.)).w_full().children(
+                    ocr_rs::math::runs(line, false)
+                        .into_iter()
+                        .map(|part| match part {
+                            ocr_rs::math::Run::Text(t) => {
+                                label(t.replace('~', " "), 15., pal.ink).line_height(px(25.))
+                            }
+                            ocr_rs::math::Run::Math(t) => equation(t, width, pal, false),
+                        }),
+                )
+            }));
+    }
     if block.is_formula() {
         return equation(&block.text, width, pal, true);
     }
@@ -281,4 +323,51 @@ mod tests {
         }
         assert!(Formula::render(r"\href{test}{x}", true).is_none());
     }
+}
+
+#[test]
+#[ignore = "set OCR_RS_SAMPLE_JSON to an OCR export"]
+fn validate_document_math() {
+    let source = std::fs::read(std::env::var_os("OCR_RS_SAMPLE_JSON").unwrap()).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&source).unwrap();
+    let converter = math_core::LatexToMathML::new(Default::default(), vec![]).unwrap();
+    let mut count = 0;
+    let mut failed = 0;
+    for page in data["pages"].as_array().unwrap() {
+        for block in page["blocks"].as_array().unwrap() {
+            let formula = matches!(
+                block["kind"].as_str(),
+                Some("display_formula" | "inline_formula")
+            );
+            for line in block["lines"].as_array().unwrap() {
+                for part in ocr_rs::math::runs(line["text"].as_str().unwrap(), formula) {
+                    if let ocr_rs::math::Run::Math(tex) = part {
+                        count += 1;
+                        let svg = ocr_rs::math::native_rows(tex).iter().all(|r| {
+                            ocr_rs::math::native_runs(r, true)
+                                .iter()
+                                .all(|piece| match piece {
+                                    ocr_rs::math::Run::Math(t) => {
+                                        Formula::render(t, true).is_some()
+                                    }
+                                    _ => true,
+                                })
+                        });
+                        let html = converter
+                            .convert_with_local_state(
+                                &ocr_rs::math::decode(tex),
+                                math_core::MathDisplay::Block,
+                            )
+                            .is_ok();
+                        if !svg || !html {
+                            eprintln!("{} svg={svg} html={html}: {tex}", page["number"]);
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{failed}/{count} failed");
+    assert_eq!(failed, 0);
 }

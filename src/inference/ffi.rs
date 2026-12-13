@@ -214,26 +214,30 @@ impl Api {
     pub fn global(dir: &Path) -> Result<&'static Api> {
         static RUNTIME: OnceLock<Api> = OnceLock::new();
         static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = INIT.lock().map_err(|_| anyhow::anyhow!("Runtime initialization failed"))?;
-        if let Some(api) = RUNTIME.get() {return Ok(api);}
+        let _guard = INIT
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Runtime initialization failed"))?;
+        if let Some(api) = RUNTIME.get() {
+            return Ok(api);
+        }
         let api = Self::open(dir)?;
-        Ok(RUNTIME.get_or_init(||api))
+        Ok(RUNTIME.get_or_init(|| api))
     }
 
-    fn register(&self, path:&Path)->Result<Library> {
+    fn register(&self, path: &Path) -> Result<Library> {
         // b13171's ggml_backend_load constructs an ANSI std::filesystem::path.
         // Load by UTF-16 with the same restricted DLL search used for the core,
         // then register the backend from the same hash-pinned distribution.
-        let dll=load(path)?;
+        let dll = load(path)?;
         // SAFETY: both entry points are the b13171 backend ABI. The caller
         // keeps the module alive as long as ggml's process-wide registry.
         unsafe {
-            if let Ok(score)=dll.get::<unsafe extern "C" fn()->i32>(b"ggml_backend_score\0") {
-                ensure!(score()>0,"Unsupported CPU backend");
+            if let Ok(score) = dll.get::<unsafe extern "C" fn() -> i32>(b"ggml_backend_score\0") {
+                ensure!(score() > 0, "Unsupported CPU backend");
             }
-            let entry=dll.get::<unsafe extern "C" fn()->Ptr>(b"ggml_backend_init\0")?;
-            let reg=entry();
-            ensure!(!reg.is_null(),"Backend initialization failed");
+            let entry = dll.get::<unsafe extern "C" fn() -> Ptr>(b"ggml_backend_init\0")?;
+            let reg = entry();
+            ensure!(!reg.is_null(), "Backend initialization failed");
             (self.ggml_backend_register)(reg);
         }
         Ok(dll)
@@ -257,8 +261,13 @@ impl Api {
                 (self.llama_log_set)(silent, ptr::null_mut());
                 (self.mtmd_helper_log_set)(silent, ptr::null_mut());
             }
-            let backend=self.register(&dir.join(cpu)).or_else(|_|self.register(&dir.join("ggml-cpu-x64.dll")))
-                .context(tr("CPU 백엔드를 로드할 수 없습니다","Cannot load the CPU backend"))?;
+            let backend = self
+                .register(&dir.join(cpu))
+                .or_else(|_| self.register(&dir.join("ggml-cpu-x64.dll")))
+                .context(tr(
+                    "CPU 백엔드를 로드할 수 없습니다",
+                    "Cannot load the CPU backend",
+                ))?;
             self._libraries.push(backend);
             (self.llama_backend_init)();
         }
@@ -266,9 +275,13 @@ impl Api {
     }
 
     pub fn gpu(&self, dir: &Path) -> Result<Ptr> {
-        self.gpu_loaded.get_or_init(||self.register(&dir.join("ggml-vulkan.dll"))
-            .map_err(|e|format!("{e:#}"))).as_ref().map_err(|e|anyhow::anyhow!("{e}"))?
-            ;
+        self.gpu_loaded
+            .get_or_init(|| {
+                self.register(&dir.join("ggml-vulkan.dll"))
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         // SAFETY: The initialized GPU library stays in the global OnceLock.
         unsafe {
             for kind in [1, 2] {

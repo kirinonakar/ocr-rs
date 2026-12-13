@@ -1,0 +1,94 @@
+# ocr-rs
+
+A local Windows OCR app built with Rust and GPUI. It combines [PP-DocLayoutV4](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) with [PaddleOCR-VL 1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF) to recognize multilingual documents, including Korean text, vertical Japanese, mathematical expressions, tables and charts.
+
+The desktop app, CLI and MCP server share the same inference and export code. Inference runs on this computer without Python or a separate model server. The first model download requires an internet connection.
+
+## Build on Windows x64
+
+Install Rust with rustup, MSVC C++ build tools and a Windows SDK. This checkout pins the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
+
+```powershell
+cargo build --release --locked
+.\target\release\ocr-rs.exe
+```
+
+For a smaller CLI without the desktop dependencies, run the following build. Its executable is in `target\cli`.
+
+```powershell
+cargo build --locked --profile cli --no-default-features --bin ocr-rs-cli
+```
+
+Keep `ocr-rs.exe` and `ocr-rs-cli.exe` together when distributing them. Install the x64 Visual C++ runtime if Windows reports a missing MSVC library. Vulkan acceleration requires a compatible GPU and driver.
+
+## Desktop workflow
+
+1. Open **Models**. Choose a model folder if needed and download approximately 2.1 GB. Downloads resume from partial files and are checked against the SHA-256 hashes in [src/assets.json](src/assets.json). Changing the folder leaves the old files in place.
+2. Open PDFs or images, drop files on the window, or add a folder and its subfolders. The app loads installed models in the background at startup. **Ready** appears when loading finishes. The model stays resident until the app closes or you change the device or model folder.
+3. Select **Auto layout** for mixed content. Other modes apply one recognition task to the entire page. Auto device selection tries Vulkan and falls back to CPU. Layout detection uses ONNX Runtime on CPU.
+4. Run OCR. Compare the original on the left with **HTML** on the right. Switch to **MD** for rendered Markdown and LaTeX, or **Blocks** to inspect and copy individual regions. Box options include lines, regions and estimated character positions.
+5. Drag a rectangle over a missed or incorrect region. Choose a recognition mode or press Enter to retry the enlarged region. Use Ctrl+Z to undo the most recent correction.
+6. Copy the result as Markdown or save a file. **Batch** exports multiple formats to a chosen folder. Completed documents are reused and duplicate output names get numeric suffixes.
+
+Cancel a PDF job with Esc or **Cancel**. Completed pages remain accessible in the open document. **Resume** processes the remaining pages. The app checks the source hash and restarts if the file changed. Closing the document or app discards unsaved in-memory progress.
+
+Open settings with Ctrl+, to change English/Korean UI and light/dark appearance. The first launch uses Korean on Korean-language Windows and English elsewhere. Ctrl+O opens files, Ctrl+Shift+O adds a folder, Ctrl+Enter starts OCR, Ctrl+S opens the save menu, and Page Up/Down changes pages. Ctrl+plus, Ctrl+minus and Ctrl+0 control zoom.
+
+## Command line
+
+```powershell
+$ocr = '.\target\release\ocr-rs-cli.exe'
+& $ocr models status
+& $ocr models download
+& $ocr models verify
+& $ocr ocr '.\scan.pdf' --pages '1,3-5' --dpi 180
+& $ocr ocr '.\formula.png' --mode formula -o '.\equation.md'
+& $ocr ocr '.\page.jpg' --device cpu --mode spotting -f json -q
+& $ocr batch '.\report.pdf' '.\scans' -r -d '.\results' -f md,html,pdf,json
+& $ocr ocr --help
+```
+
+The model location is resolved from `--model-dir`, then `OCR_RS_HOME`, then the folder selected in the app, defaulting to `%LOCALAPPDATA%\ocr-rs`. Use `--download` to install missing assets before a job. Single-file Markdown, plain text and JSON go to stdout unless a destination is provided. Batch stdout lists output paths. Errors and progress go to stderr. A nonzero exit code can indicate partial batch failure. The repository includes a [CLI skill](skills/ocr-rs-cli/SKILL.md).
+
+| Format | Contents |
+| --- | --- |
+| md | Reading order, headings, tables and LaTeX |
+| html | Positioned, selectable OCR content with semantic markup and MathML. No embedded original page image. |
+| pdf | Original PDF with an incremental invisible Unicode layer, or an image-backed searchable PDF. Unselected original PDF pages remain in the output. |
+| json | Page sizes, blocks, reading order, quadrilaterals in source pixels from the top left, estimated positions and warnings |
+| txt | Plain text |
+
+Inputs include PDF, PNG, JPEG, WebP, BMP, TIFF and GIF. For multi-frame images the first frame is used. Password-protected PDFs are unsupported. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ.
+
+## MCP
+
+Copy JSON or Codex TOML from settings, or configure a stdio server manually. Use the actual installation path. Repeat `--allow-root` to restrict file access to specific directories. Omitting it allows paths accessible to the current process.
+
+```json
+{
+  "mcpServers": {
+    "ocr-rs": {
+      "command": "D:/Apps/ocr-rs/ocr-rs-cli.exe",
+      "args": ["mcp", "--allow-root", "D:/Scans"]
+    }
+  }
+}
+```
+
+The server exposes `models_status`, `models_download`, `ocr` and `ocr_batch`. Use `path` for a single input or `paths` for a batch. Set `include_boxes` for geometry. Specify `output_dir` and `formats` for file exports. Allow enough time for model initialization and long documents.
+
+## Tests
+
+```powershell
+cargo test --release --locked
+cargo clippy --all-targets --all-features -- -D warnings
+.\tests\fixtures.ps1 tmp/fixtures
+cargo test --release --test mcp -- --include-ignored
+cargo test --features render-tests --bin ocr-rs render_recognized_page -- --ignored
+```
+
+The last two commands require installed models. The rendering test uses an offscreen GPU surface. Additional ignored tests use local sample files specified by `OCR_RS_TEST_PDF`, `OCR_RS_TEST_IMAGE` and `OCR_RS_SAMPLE_JSON`.
+
+## License
+
+The original ocr-rs code is distributed under the [MIT license](LICENSE). Third-party models, runtimes, fonts and dependencies retain their own licenses. The searchable PDF layer uses [Tesseract's glyphless font](https://github.com/tesseract-ocr/tesseract/blob/main/tessdata/pdf.ttf) under the [Apache 2.0 license](assets/tessdata-LICENSE.txt). The native runtime packages come from [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) and [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases/tag/v1.32.0).

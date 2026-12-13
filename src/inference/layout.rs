@@ -146,7 +146,13 @@ impl Layout {
             )
         );
         let mut candidates = Vec::new();
-        for (row, &q) in boxes.as_chunks::<10>().0.iter().zip(queries).take(count[0] as usize) {
+        for (row, &q) in boxes
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .zip(queries)
+            .take(count[0] as usize)
+        {
             if !row.iter().all(|v| v.is_finite()) || row[0] < 0. || row[1] < 0.45 {
                 continue;
             }
@@ -231,6 +237,9 @@ impl Layout {
             .into_iter()
             .map(|i| regions[i])
             .collect();
+        if sorted.iter().any(|r| r.kind == "vertical_text") {
+            return Ok(sorted);
+        }
         for quad in super::refine::uncovered(image, &sorted) {
             let [_, top, _, bottom] = quad.bounds();
             let idx = sorted

@@ -88,7 +88,7 @@ pub struct Entry {
     pub count: usize,
     pub number: usize,
     pub doc: Option<Arc<Document>>,
-    pub partial: Vec<Page>,
+
     pub error: Option<String>,
     pub running: bool,
     pub undo: Option<(usize, Page)>,
@@ -101,11 +101,16 @@ impl Entry {
             count: 1,
             number: 1,
             doc: None,
-            partial: Vec::new(),
+
             error: None,
             running: false,
             undo: None,
         }
+    }
+    pub fn complete(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|d| d.pages.len() == d.total_pages)
     }
     pub fn name(&self) -> String {
         self.path
@@ -115,7 +120,7 @@ impl Entry {
             .to_string()
     }
     pub fn page(&self) -> Option<&Page> {
-        let pages = self.doc.as_ref().map_or(&self.partial, |doc| &doc.pages);
+        let pages = &self.doc.as_ref()?.pages;
         pages.get(self.number - 1)
     }
 }
@@ -151,6 +156,7 @@ pub struct Workspace {
     pub message: String,
     pub error: bool,
     pub busy: Option<Control>,
+    picking: bool,
     pub progress: Option<(usize, usize)>,
     pub preview_size: (f32, f32),
     ticket: usize,
@@ -232,6 +238,7 @@ impl Workspace {
             message: String::new(),
             error: false,
             busy: None,
+            picking: false,
             progress: None,
             preview_size: (0., 0.),
             ticket: 0,
@@ -258,11 +265,11 @@ impl Workspace {
         self.current().and_then(Entry::page)
     }
     pub fn can_save_all(&self) -> bool {
-        !self.entries.is_empty() && self.entries.iter().all(|e| e.doc.is_some())
+        !self.entries.is_empty() && self.entries.iter().all(Entry::complete)
     }
 
     pub fn pending(&self) -> usize {
-        self.entries.iter().filter(|e| e.doc.is_none()).count()
+        self.entries.iter().filter(|e| !e.complete()).count()
     }
 
     fn preload(&mut self) {
@@ -399,7 +406,7 @@ impl Workspace {
                 if let Some(e) = self.entries.get_mut(i) {
                     e.running = true;
                     e.error = None;
-                    e.partial.clear();
+
                     if i == self.selected {
                         self.selected_block = None;
                     }
@@ -408,25 +415,34 @@ impl Workspace {
             }
             Event::Page(i, p) => {
                 if let Some(e) = self.entries.get_mut(i) {
-                    e.partial.push(p);
+                    e.count = p.total_pages;
+                    if p.pages[0].number == 1 {
+                        e.doc = Some(Arc::new(p));
+                        e.undo = None;
+                    } else if let Some(doc) = &mut e.doc {
+                        Arc::make_mut(doc).pages.extend(p.pages);
+                    }
                 }
             }
             Event::Result(i, result) => {
                 if let Some(e) = self.entries.get_mut(i) {
                     e.running = false;
-                    e.partial.clear();
+
                     match result {
                         Ok(doc) => {
                             e.count = doc.total_pages;
                             e.doc = Some(doc);
                             e.undo = None;
                         }
-                        Err(error) => e.error = Some(format!("{error:#}")),
+                        Err(error) if !self.busy.as_ref().is_some_and(Control::cancelled) => {
+                            e.error = Some(format!("{error:#}"))
+                        }
+                        Err(_) => {}
                     }
                 }
             }
             Event::Finish(result) => {
-                self.busy = None;
+                let cancelled = self.busy.take().is_some_and(|c| c.cancelled());
                 self.ready = self.assets.ready();
                 if self.ready
                     && self.backend.is_none()
@@ -440,12 +456,21 @@ impl Workspace {
                 for e in &mut self.entries {
                     e.running = false;
                 }
-                match result {
-                    Ok(message) => {
-                        self.error = false;
-                        self.message = message;
+                if cancelled {
+                    self.error = false;
+                    self.message = tr(
+                        "취소됨 · 완료된 페이지를 보존했습니다",
+                        "Cancelled · Finished pages retained",
+                    )
+                    .into();
+                } else {
+                    match result {
+                        Ok(message) => {
+                            self.error = false;
+                            self.message = message;
+                        }
+                        Err(e) => self.fail(e),
                     }
-                    Err(e) => self.fail(e),
                 }
             }
         }
@@ -523,7 +548,11 @@ impl Workspace {
             .iter()
             .map(|e| Input {
                 path: e.path.clone(),
-                completed: if reuse { e.doc.clone() } else { None },
+                completed: if reuse || !e.complete() {
+                    e.doc.clone()
+                } else {
+                    None
+                },
             })
             .collect();
         self.launch(
@@ -560,6 +589,9 @@ impl Workspace {
 
     pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         use Action::*;
+        if self.picking {
+            return;
+        }
         let menu = self.menu.take();
         let busy = self.busy.is_some();
         match action {
@@ -581,18 +613,7 @@ impl Workspace {
                 }
                 self.menu = Some(Menu::Interface);
             }
-            ChangeFolder if !busy => {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_parent(window)
-                    .set_directory(&self.assets.root)
-                    .set_title(tr("모델 폴더 선택", "Choose a model folder"))
-                    .pick_folder()
-                    && let Err(e) = self.use_folder(dir)
-                {
-                    self.fail(e);
-                }
-                self.menu = Some(Menu::Models);
-            }
+            ChangeFolder if !busy => self.pick(Action::ChangeFolder, window, cx),
             RevealFolder => {
                 if let Err(e) = self.reveal() {
                     self.fail(e);
@@ -652,29 +673,7 @@ impl Workspace {
                     self.menu = Some(which);
                 }
             }
-            Open if !busy => {
-                let picked = rfd::FileDialog::new()
-                    .set_parent(window)
-                    .set_title(tr("PDF 및 이미지 열기", "Open PDFs and images"))
-                    .add_filter(tr("PDF 및 이미지", "PDFs and images"), EXTENSIONS)
-                    .add_filter("PDF", &["pdf"])
-                    .pick_files();
-                if let Some(paths) = picked {
-                    self.discover(paths, cx);
-                }
-            }
-            Folder if !busy => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_parent(window)
-                    .set_title(tr(
-                        "폴더 추가 · 하위 폴더 포함",
-                        "Add folder and subfolders",
-                    ))
-                    .pick_folder()
-                {
-                    self.discover(vec![path], cx);
-                }
-            }
+            Open | Folder if !busy => self.pick(action, window, cx),
             Remove(i) if !busy && i < self.entries.len() => {
                 self.entries.remove(i);
                 if self.selected > i {
@@ -704,15 +703,7 @@ impl Workspace {
                 }
             }
             Run if !busy => self.run(None),
-            Batch if !busy && !self.formats.is_empty() => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_parent(window)
-                    .set_title(tr("일괄 저장할 폴더 선택", "Select a batch output folder"))
-                    .pick_folder()
-                {
-                    self.run(Some(path));
-                }
-            }
+            Batch if !busy && !self.formats.is_empty() => self.pick(action, window, cx),
             Cancel => {
                 if let Some(stop) = &self.busy {
                     stop.cancel();
@@ -782,30 +773,89 @@ impl Workspace {
                 }
                 self.menu = Some(super::state::Menu::Batch);
             }
-            Save(f) if !busy => {
-                if let Some(e) = self.current()
-                    && let Some(doc) = e.doc.clone()
-                {
-                    let name = format!(
-                        "{}.ocr.{}",
-                        e.path.file_stem().unwrap_or_default().to_string_lossy(),
-                        f.ext()
-                    );
-                    let dialog = rfd::FileDialog::new()
-                        .set_parent(window)
-                        .add_filter(f.ext(), &[f.ext()])
-                        .set_file_name(name);
-                    if let Some(mut path) = dialog.save_file() {
-                        if path.extension().is_none() {
-                            path.set_extension(f.ext());
-                        }
-                        self.launch(Work::Save(doc, f, path), tr("저장 중", "Saving…"));
-                    }
-                }
-            }
+            Save(_) if !busy => self.pick(action, window, cx),
             _ => {}
         }
         cx.notify();
+    }
+
+    // rfd's Windows async implementation runs the modal COM loop on
+    // a dedicated STA thread. Never nest it inside an active GPUI update.
+    fn pick(&mut self, action: Action, window: &Window, cx: &mut Context<Self>) {
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+        let folder = self.assets.root.clone();
+        let doc = self.current().and_then(|e| e.doc.clone());
+        self.picking = true;
+        cx.spawn(async move |this, cx| {
+            let files = match action {
+                Action::Open => dialog
+                    .set_title(tr("PDF 및 이미지 열기", "Open PDFs and images"))
+                    .add_filter(tr("PDF 및 이미지", "PDFs and images"), EXTENSIONS)
+                    .pick_files()
+                    .await
+                    .unwrap_or_default(),
+                Action::Save(f) => {
+                    if let Some(doc) = &doc {
+                        let name = format!(
+                            "{}.ocr.{}",
+                            doc.source.file_stem().unwrap_or_default().to_string_lossy(),
+                            f.ext()
+                        );
+                        dialog
+                            .add_filter(f.ext(), &[f.ext()])
+                            .set_file_name(name)
+                            .save_file()
+                            .await
+                            .into_iter()
+                            .collect()
+                    } else {
+                        vec![]
+                    }
+                }
+                _ => {
+                    let dialog = match action {
+                        Action::ChangeFolder => dialog
+                            .set_directory(folder)
+                            .set_title(tr("모델 폴더 선택", "Choose a model folder")),
+                        Action::Batch => dialog
+                            .set_title(tr("일괄 저장할 폴더 선택", "Select a batch output folder")),
+                        _ => dialog.set_title(tr(
+                            "폴더 추가 · 하위 폴더 포함",
+                            "Add folder and subfolders",
+                        )),
+                    };
+                    dialog.pick_folder().await.into_iter().collect()
+                }
+            };
+            let paths: Vec<_> = files.into_iter().map(|f| f.path().to_owned()).collect();
+            let _ = this.update(cx, |s, cx| {
+                s.picking = false;
+                if action == Action::ChangeFolder {
+                    s.menu = Some(Menu::Models);
+                }
+                if let Some(mut path) = paths.first().cloned() {
+                    match action {
+                        Action::ChangeFolder => {
+                            if let Err(e) = s.use_folder(path) {
+                                s.fail(e);
+                            }
+                        }
+                        Action::Batch => s.run(Some(path)),
+                        Action::Save(f) => {
+                            if let Some(doc) = doc {
+                                if path.extension().is_none() {
+                                    path.set_extension(f.ext());
+                                }
+                                s.launch(Work::Save(doc, f, path), tr("저장 중", "Saving…"));
+                            }
+                        }
+                        _ => s.discover(paths, cx),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

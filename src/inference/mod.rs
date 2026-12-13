@@ -2,6 +2,7 @@ mod chart;
 mod correction;
 mod engine;
 mod ffi;
+mod geometry;
 mod layout;
 mod order;
 mod refine;

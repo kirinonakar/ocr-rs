@@ -21,7 +21,10 @@ impl Engine {
     fn check_limit(max_tokens: usize) -> Result<()> {
         ensure!(
             (32..=6144).contains(&max_tokens),
-            tr("max_tokens 범위는 32–6144입니다", "max_tokens must be between 32 and 6144")
+            tr(
+                "max_tokens 범위는 32–6144입니다",
+                "max_tokens must be between 32 and 6144"
+            )
         );
         Ok(())
     }
@@ -126,7 +129,62 @@ impl Engine {
                 regions.len(),
                 region.kind
             ));
-            let (crop, bounds) = layout::crop(image, region);
+            let (mut crop, bounds) = layout::crop(image, region);
+            if region.kind == "vertical_text" {
+                super::geometry::clear_edge(&mut crop);
+                let mut lines = Vec::new();
+                for (x, y, r, b) in super::geometry::columns(&crop) {
+                    let (w, h) = (r - x, b - y);
+                    let margin = (w / 7).max(3);
+                    let mut strip =
+                        RgbImage::from_pixel(w + 2 * margin, h + 2 * margin, Rgb([255; 3]));
+                    imageops::replace(
+                        &mut strip,
+                        &imageops::crop_imm(&crop, x, y, w, h).to_image(),
+                        margin.into(),
+                        margin.into(),
+                    );
+                    let read = self.recognizer.generate(
+                        &strip,
+                        Mode::Text,
+                        self.max_tokens.min(256),
+                        control,
+                    )?;
+                    let text = read.text.split_whitespace().collect::<String>();
+                    if text.is_empty() || read.warning.is_some() {
+                        continue;
+                    }
+                    let (cw, ch) = (crop.width() as f32, crop.height() as f32);
+                    lines.push(crate::Line {
+                        text,
+                        quad: bounds.map(Quad::rect(
+                            x as f32 / cw,
+                            y as f32 / ch,
+                            w as f32 / cw,
+                            h as f32 / ch,
+                        )),
+                        estimated: false,
+                    });
+                }
+                if !lines.is_empty() {
+                    let text = lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    page.blocks.push(Block {
+                        kind: region.kind.into(),
+                        quad: region.quad,
+                        layout_score: region.score,
+                        markdown: text.replace('\n', "  \n"),
+                        text,
+                        lines,
+                        table: None,
+                        bars: vec![],
+                    });
+                    continue;
+                }
+            }
             let (crop, bounds) = pad_thin(crop, bounds);
             if let Some(block) = self.process(&crop, region, bounds, &mut page.warnings, control)? {
                 page.blocks.push(block);
@@ -143,6 +201,9 @@ impl Engine {
         // Locations from padded crops may extend just beyond the original.
         for block in &mut page.blocks {
             for line in &mut block.lines {
+                if block.kind != "vertical_text" && !line.estimated {
+                    super::geometry::align_y(image, line);
+                }
                 line.quad = line.quad.clamp(width as f32, height as f32);
             }
             if block.table.is_none() {
@@ -199,8 +260,8 @@ impl Engine {
                     // Borrow spaces from a direct read only when every other
                     // character agrees. The measured boxes never change.
                     if self.mode == Mode::Auto && structure::needs_spacing(&lines, region.kind) {
-                        let direct=generate(&mut self.recognizer,Mode::Text,warnings)?;
-                        structure::restore_spacing(&mut lines,&direct);
+                        let direct = generate(&mut self.recognizer, Mode::Text, warnings)?;
+                        structure::restore_spacing(&mut lines, &direct);
                     }
                     text = structure::join_spots(&lines);
                 } else if region.picture() {

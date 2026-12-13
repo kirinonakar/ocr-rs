@@ -40,7 +40,7 @@ pub enum Event {
     Preview(usize, Result<Preview>),
     Files(Vec<PathBuf>),
     Start(usize),
-    Page(usize, Page),
+    Page(usize, Document),
     Result(usize, Result<Arc<Document>>),
     Finish(Result<String>),
 }
@@ -326,9 +326,13 @@ impl Work {
                 let mut reused = 0;
                 for (i, (input, job)) in files.into_iter().zip(&jobs).enumerate() {
                     control.check()?;
-                    let doc = if let Some(doc) = input.completed {
+                    let doc = if let Some(doc) = input
+                        .completed
+                        .as_ref()
+                        .filter(|d| d.pages.len() == d.total_pages)
+                    {
                         reused += 1;
-                        doc
+                        doc.clone()
                     } else {
                         let native = engine
                             .as_deref_mut()
@@ -340,9 +344,37 @@ impl Work {
                             .context(tr("종료됨", "Closed"))?;
                         let result = protect(|| {
                             let source = Source::open(&job.path)?;
-                            native.run(&source, settings.dpi, None, control, |p| {
-                                let _ = events.send(Event::Page(i, p.clone()));
-                            })
+                            let previous = input.completed.filter(|d| {
+                                d.source_sha256 == source.fingerprint()
+                                    && d.total_pages == source.count()
+                            });
+                            let done = previous.as_ref().map_or(0, |d| d.pages.len());
+                            let dpi = previous.as_ref().map_or(settings.dpi, |d| d.dpi);
+                            let backend = native.backend().to_owned();
+                            let mut tail = native.run(
+                                &source,
+                                dpi,
+                                Some(&format!("{}-", done + 1)),
+                                control,
+                                |p| {
+                                    let _ = events.send(Event::Page(
+                                        i,
+                                        Document {
+                                            source: source.path.clone(),
+                                            source_sha256: source.fingerprint().into(),
+                                            total_pages: source.count(),
+                                            dpi,
+                                            model: "PaddleOCR-VL-1.8",
+                                            backend: backend.clone(),
+                                            pages: vec![p.clone()],
+                                        },
+                                    ));
+                                },
+                            )?;
+                            if let Some(prev) = previous {
+                                tail.pages.splice(0..0, prev.pages.iter().cloned());
+                            }
+                            Ok(tail)
                         });
                         match result {
                             Ok(doc) => {

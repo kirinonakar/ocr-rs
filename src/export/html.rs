@@ -2,8 +2,14 @@
 //! line uses the same quadrilateral as the preview and the PDF text layer.
 use crate::{Block, Control, Document, Line, Quad, Table, locale::tr, message};
 use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
+use sha2::{Digest, Sha256};
 use std::io::Write;
+
+// Fit MathML after the browser has selected its actual math and CJK fonts.
+// The CSP authorizes only this fixed, data-independent script.
+const FIT: &str = r#"document.fonts.ready.then(()=>{for(const e of document.querySelectorAll('.equation>span')){const p=e.parentElement;const k=Math.min(1,p.clientWidth/Math.max(1,e.scrollWidth),p.clientHeight/Math.max(1,e.scrollHeight));e.style.transform='scale('+k+')'}})"#;
 
 fn escape(s: &str) -> String {
     s.chars()
@@ -33,9 +39,11 @@ math{font-family:'Cambria Math','STIX Two Math',math}
 pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> Result<()> {
     let title = escape(&doc.source.file_name().unwrap_or_default().to_string_lossy());
     let lang = tr("ko", "en");
+    let digest = STANDARD.encode(Sha256::digest(FIT.as_bytes()));
+    let mut fit = false;
     write!(
         out,
-        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'"><title>{title} · ocr-rs</title>{CSS}</head><body><main>"#
+        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'sha256-{digest}'"><title>{title} · ocr-rs</title>{CSS}</head><body><main>"#
     )?;
     let math = LatexToMathML::new(MathCoreConfig::default(), vec![]).ok();
     for page in &doc.pages {
@@ -57,26 +65,12 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
                 continue;
             }
             let pos = placement(block.quad, frame);
+            fit |= block.is_formula()
+                || block.lines.iter().any(|l| {
+                    l.text.contains("\\(") || l.text.contains("\\[") || l.text.contains('$')
+                });
             if let Some(table) = &block.table {
-                write_table(block, table, &pos, out)?;
-                continue;
-            }
-            if block.is_formula()
-                && let Some(converter) = &math
-                && let Some(formula) = mathml(converter, &block.text)
-            {
-                let mut lines = 1.1;
-                if block.text.contains("frac") {
-                    lines = 2.4;
-                }
-                if block.text.contains("begin{") {
-                    lines = 1.4 * (block.text.matches("\\\\").count() + 1) as f32;
-                }
-                let font = block.quad.dimensions().1 / lines / w as f32 * 100.;
-                writeln!(
-                    out,
-                    r#"<div class="equation" style="{pos};font-size:{font:.5}cqw">{formula}</div>"#
-                )?;
+                write_table(block, table, &pos, math.as_ref(), out)?;
                 continue;
             }
             let tag = block.html_tag();
@@ -94,14 +88,54 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
                 )?;
             }
             for span in &block.lines {
-                write_line(span, block.quad, out)?;
+                if !mixed(span, block.quad, block.is_formula(), math.as_ref(), out)? {
+                    write_line(span, block.quad, out)?;
+                }
             }
             writeln!(out, "</{tag}>")?;
         }
         writeln!(out, "</article>")?;
     }
+    if fit {
+        write!(out, "<script>{FIT}</script>")?;
+    }
     out.write_all(b"</main></body></html>")?;
     Ok(())
+}
+
+fn mixed(
+    line: &Line,
+    parent: Quad,
+    formula: bool,
+    converter: Option<&LatexToMathML>,
+    out: &mut impl Write,
+) -> Result<bool> {
+    use crate::math::{Run, runs};
+    let runs = runs(&line.text, formula);
+    if !runs.iter().any(|r| matches!(r, Run::Math(_))) {
+        return Ok(false);
+    }
+    let mut content = String::new();
+    for run in runs {
+        match run {
+            Run::Text(s) => content.push_str(&escape(&s.replace('~', " "))),
+            Run::Math(s) => content.push_str(
+                &converter
+                    .and_then(|m| mathml(m, s))
+                    .unwrap_or_else(|| escape(s))
+                    .replace("display=\"block\"", "display=\"inline\""),
+            ),
+        }
+    }
+    let pos = placement(line.quad, parent);
+    let (w, h) = line.quad.dimensions();
+    let units = if line.text.contains("frac") { 2.2 } else { 1.1 };
+    write!(
+        out,
+        r#"<svg class="line" style="{pos}" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" class="equation" style="width:100%;height:100%;white-space:pre;font-size:{}px"><span style="flex:none;display:block;width:max-content;line-height:1.16">{content}</span></div></foreignObject></svg>"#,
+        h / units
+    )?;
+    Ok(true)
 }
 
 fn mathml(converter: &LatexToMathML, s: &str) -> Option<String> {
@@ -109,7 +143,7 @@ fn mathml(converter: &LatexToMathML, s: &str) -> Option<String> {
         return None;
     }
     let result = converter
-        .convert_with_local_state(s, MathDisplay::Block)
+        .convert_with_local_state(&crate::math::decode(s), MathDisplay::Block)
         .ok()?
         .mathml;
     if result.contains("href=") || result.contains("<script") {
@@ -177,7 +211,13 @@ fn write_line(line: &Line, parent: Quad, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn write_table(block: &Block, grid: &Table, pos: &str, out: &mut impl Write) -> Result<()> {
+fn write_table(
+    block: &Block,
+    grid: &Table,
+    pos: &str,
+    math: Option<&LatexToMathML>,
+    out: &mut impl Write,
+) -> Result<()> {
     write!(out, r#"<table style="{pos}"><colgroup>"#)?;
     for col in grid.columns.windows(2) {
         write!(
@@ -206,7 +246,9 @@ fn write_table(block: &Block, grid: &Table, pos: &str, out: &mut impl Write) -> 
             write!(out, ">")?;
             let cell = block.quad.map(grid.bounds(c));
             for line in block.lines.iter().skip(c.first_line).take(c.line_count) {
-                write_line(line, cell, out)?;
+                if !mixed(line, cell, false, math, out)? {
+                    write_line(line, cell, out)?;
+                }
             }
             write!(out, "</{tag}>")?;
         }
