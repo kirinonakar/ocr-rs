@@ -1,0 +1,284 @@
+//! Local rendering for Markdown and TeX. No browser, script execution or
+//! network image fetching is involved.
+use super::{components::*, preferences::Palette, results::result_body};
+use gpui::{Div, FontStyle, FontWeight, HighlightStyle, StyledText, div, prelude::*, px, rgb, svg};
+use latex_rust::{MathFont, MathStyle, SvgOptions, layout, parse, render_svg_with_metrics};
+use ocr_rs::Block;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc};
+
+#[derive(Clone)]
+pub struct Formula {
+    svg: Arc<[u8]>,
+    w: f32,
+    h: f32,
+}
+
+type Cache = HashMap<(String, bool), Option<Formula>>;
+thread_local! {
+    static FONT:Option<MathFont>=MathFont::stix_two_math().ok();
+    static CACHE:RefCell<Cache>=RefCell::new(Cache::default());
+}
+
+impl Formula {
+    pub fn render(tex: &str, display: bool) -> Option<Self> {
+        let tex = tex.trim();
+        if !ocr_rs::suitable_math(tex) {
+            return None;
+        }
+        CACHE.with_borrow_mut(|cache| {
+            let key = (tex.to_owned(), display);
+            if let Some(item) = cache.get(&key) {
+                return item.clone();
+            }
+            let result = std::panic::catch_unwind(|| {
+                FONT.with(|font| {
+                    let font = font.as_ref()?;
+                    let ast = parse(tex).ok()?;
+                    let tree = layout(
+                        &ast,
+                        font,
+                        if display {
+                            MathStyle::Display
+                        } else {
+                            MathStyle::Text
+                        },
+                    )
+                    .ok()?;
+                    let data = render_svg_with_metrics(&tree, font, &SvgOptions::new()).ok()?;
+                    let w = f32::from_bits(data.width_pt.to_ieee32_bits());
+                    let h = f32::from_bits(data.height_pt.to_ieee32_bits());
+                    if w <= 0. || h <= 0. || !w.is_finite() || !h.is_finite() {
+                        return None;
+                    }
+                    Some(Self {
+                        svg: Arc::from(data.svg.into_bytes()),
+                        w,
+                        h,
+                    })
+                })
+            })
+            .ok()
+            .flatten();
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, result.clone());
+            result
+        })
+    }
+
+    pub fn fit(&self, width: f32, height: f32, color: u32) -> Div {
+        let scale = (width / self.w).min(height / self.h);
+        row().justify_center().w(px(width)).h(px(height)).child(
+            svg()
+                .data(&self.svg)
+                .text_color(rgb(color))
+                .w(px((self.w * scale).max(1.)))
+                .h(px((self.h * scale).max(1.))),
+        )
+    }
+}
+
+pub fn equation(tex: &str, width: f32, pal: Palette, display: bool) -> Div {
+    if let Some(math) = Formula::render(tex, display) {
+        let factor = if display { 1.92 } else { 1.36 };
+        let w = (math.w * factor).min(width.max(10.));
+        let h = (w * math.h / math.w).max(6.);
+        let body = math.fit(w, h, pal.ink);
+        if display {
+            return row().w_full().py(px(11.)).justify_center().child(body);
+        }
+        return body;
+    }
+    label(tex, 14., pal.formula)
+        .font_family("Consolas")
+        .bg(rgb(pal.formula_bg))
+        .p(px(4.))
+}
+
+#[derive(Default)]
+struct Runs {
+    text: String,
+    spans: Vec<(Range<usize>, HighlightStyle)>,
+    bold: bool,
+    italic: bool,
+    link: bool,
+    strike: bool,
+}
+impl Runs {
+    fn add(&mut self, text: &str, code: bool, pal: Palette) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        if code || self.bold || self.italic || self.link || self.strike {
+            self.spans.push((
+                start..self.text.len(),
+                HighlightStyle {
+                    font_weight: self.bold.then_some(FontWeight::BOLD),
+                    font_style: self.italic.then_some(FontStyle::Italic),
+                    background_color: code.then(|| rgb(pal.backdrop).into()),
+                    color: self.link.then(|| rgb(pal.accent).into()),
+                    strikethrough: self.strike.then(Default::default),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    fn take(&mut self, pal: Palette, heading: usize, code: bool, quote: bool) -> Option<Div> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let text = StyledText::new(std::mem::take(&mut self.text))
+            .with_highlights(std::mem::take(&mut self.spans));
+        let size = match heading {
+            1 => 24.,
+            2 => 20.,
+            3.. => 17.,
+            _ => 15.,
+        };
+        Some(
+            div()
+                .text_size(px(size))
+                .line_height(px(size * 1.62))
+                .text_color(rgb(pal.ink))
+                .min_w(px(0.))
+                .when(heading > 0, |d| d.font_weight(FontWeight::BOLD))
+                .when(code, |d| {
+                    d.bg(rgb(pal.pale))
+                        .font_family("Consolas")
+                        .p(px(9.))
+                        .rounded(px(6.))
+                })
+                .when(quote, |d| {
+                    d.pl(px(12.))
+                        .border_l(px(3.))
+                        .border_color(rgb(pal.art))
+                        .text_color(rgb(pal.muted))
+                })
+                .child(text),
+        )
+    }
+}
+
+/// Keep header levels, line breaks, emphasis, inline code and math. Tables
+/// are rendered from the original cells, including escaped pipes in labels.
+pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
+    if block.is_formula() {
+        return equation(&block.text, width, pal, true);
+    }
+    if matches!(block.kind.as_str(), "table" | "chart") && block.text.contains('\t') {
+        return result_body(pal, block);
+    }
+    let mut elements = Vec::<Div>::new();
+    let mut row_items = Vec::<Div>::new();
+    let mut runs = Runs::default();
+    let (mut heading, mut code, mut quote) = (0, false, false);
+    let mut ordered = None;
+    let options = Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    macro_rules! flush_text {
+        () => {
+            if let Some(d) = runs.take(pal, heading, code, quote) {
+                row_items.push(d);
+            }
+        };
+    }
+    macro_rules! flush_row {
+        () => {{
+            flush_text!();
+            if row_items.len() == 1 {
+                elements.push(row_items.pop().unwrap());
+            } else if !row_items.is_empty() {
+                elements.push(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(2.))
+                        .children(std::mem::take(&mut row_items)),
+                );
+            }
+        }};
+    }
+    let markup = block
+        .markdown
+        .replace("\\(", "$")
+        .replace("\\)", "$")
+        .replace("\\[", "$$")
+        .replace("\\]", "$$");
+    for event in Parser::new_ext(&markup, options) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => heading = level as usize,
+            Event::Start(Tag::Strong) => runs.bold = true,
+            Event::Start(Tag::Emphasis) => runs.italic = true,
+            Event::Start(Tag::Link { .. }) => runs.link = true,
+            Event::Start(Tag::Strikethrough) => runs.strike = true,
+            Event::Start(Tag::BlockQuote(_)) => quote = true,
+            Event::Start(Tag::CodeBlock(_)) => code = true,
+            Event::Start(Tag::List(index)) => ordered = index,
+            Event::Start(Tag::Item) => {
+                if let Some(i) = &mut ordered {
+                    runs.add(&format!("{i}.  "), false, pal);
+                    *i += 1;
+                } else {
+                    runs.add("•  ", false, pal);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                flush_row!();
+                heading = 0;
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Item) => flush_row!(),
+            Event::End(TagEnd::CodeBlock) => {
+                flush_row!();
+                code = false;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                flush_row!();
+                quote = false;
+            }
+            Event::End(TagEnd::Strong) => runs.bold = false,
+            Event::End(TagEnd::Emphasis) => runs.italic = false,
+            Event::End(TagEnd::Strikethrough) => runs.strike = false,
+            Event::End(TagEnd::Link) => runs.link = false,
+            Event::Text(s) | Event::InlineHtml(s) | Event::Html(s) => runs.add(&s, false, pal),
+            Event::Code(s) => runs.add(&s, true, pal),
+            Event::SoftBreak | Event::HardBreak => flush_row!(),
+            Event::Rule => {
+                flush_row!();
+                elements.push(div().w_full().h(px(1.)).bg(rgb(pal.divider)));
+            }
+            Event::InlineMath(s) => {
+                flush_text!();
+                row_items.push(equation(&s, width, pal, false));
+            }
+            Event::DisplayMath(s) => {
+                flush_row!();
+                elements.push(equation(&s, width, pal, true));
+            }
+            Event::TaskListMarker(done) => runs.add(if done { "☑ " } else { "☐ " }, false, pal),
+            _ => {}
+        }
+    }
+    flush_row!();
+    col().gap(px(3.)).w_full().children(elements)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn renders_fraction_and_exponents_as_paths() {
+        for expr in [
+            r"\frac{1}{2}",
+            r"\mathrm{E}=\mathrm{mc}^{2}",
+            r"\int_0^1 x^2 dx",
+        ] {
+            let f = Formula::render(expr, true).unwrap();
+            assert!(f.w > 0. && f.h > 0.);
+            assert!(std::str::from_utf8(&f.svg).unwrap().contains("<path"));
+        }
+        assert!(Formula::render(r"\href{test}{x}", true).is_none());
+    }
+}

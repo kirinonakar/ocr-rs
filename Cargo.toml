@@ -17,13 +17,12 @@ path = "src/cli/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:rfd", "dep:windows-sys", "dep:raw-window-handle"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:rfd", "dep:windows-sys", "dep:raw-window-handle","dep:latex-rust","dep:pulldown-cmark"]
 render-tests = ["gui", "gpui/test-support", "gpui_platform/test-support", "dep:gpui_renderer_wgpu"]
 
 [dependencies]
 anyhow = "1"
 arboard = { version = "3", default-features = false }
-base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 directories = "6"
@@ -33,6 +32,9 @@ gpui_renderer_wgpu = { version = "0.3", features = ["test-support"], optional = 
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["bmp","gif","jpeg","png","tiff","webp"] }
 libloading = "0.9"
+latex-rust = {version = "3.0.3", optional = true}
+pulldown-cmark = {version = "0.13", default-features = false, optional = true}
+math-core = "0.9"
 lopdf = { version = "0.48", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 regex = "1"
@@ -60,3 +62,10 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 
 [profile.release]
 strip = "debuginfo"
+
+[profile.cli]
+inherits = "release"
+opt-level = "s"
+codegen-units = 1
+lto = "fat"
+strip = "symbols"

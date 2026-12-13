@@ -40,6 +40,8 @@ try {
     Write-FixtureLine 'E = mc²' 520 915 54 'Cambria Math'
     Save-FixtureArea 'formula' 465 912 408 132
     Write-FixtureLine '3. 그래프' 76 1090 30 'Malgun Gothic' $true
+    Save-FixtureArea 'heading-space' 73 394 248 70
+    Save-FixtureArea 'heading-digit' 73 1084 190 68
     Write-FixtureLine 'Sales by quarter' 491 1160 28 'Segoe UI' $true
     $g.DrawLine($rule,220,1240,220,1530)
     $g.DrawLine($rule,220,1530,1140,1530)

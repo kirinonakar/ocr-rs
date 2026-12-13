@@ -1,104 +1,284 @@
 //! In-memory GPUI scenes. No desktop window, input injection or screen capture.
-use super::{Workspace,state::{Action,Menu,Boxes}};
+use super::preferences::{Preferences, Theme};
+use super::{
+    Workspace,
+    state::{Action, Boxes, Menu, Tab},
+};
 use anyhow::Result;
-use gpui::{HeadlessAppContext,WindowHandle,AppContext,px,size};
-use gpui_renderer_wgpu::{CosmicTextSystem,WgpuHeadlessRenderer};
-use ocr_rs::Assets;
+use gpui::{
+    AppContext, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, PlatformInput, Point, WindowHandle, point, px, size,
+};
+use gpui_renderer_wgpu::{CosmicTextSystem, WgpuHeadlessRenderer};
 use ocr_rs::locale::Language;
-use super::preferences::{Theme,Preferences};
-static RENDER:std::sync::Mutex<()>=std::sync::Mutex::new(());
-use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
+use ocr_rs::{Assets, inference::Mode};
+static RENDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-fn context()->HeadlessAppContext {
-    HeadlessAppContext::with_platform(Arc::new(CosmicTextSystem::new("Malgun Gothic")),Arc::new(()),
-        ||Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))))
+fn context() -> HeadlessAppContext {
+    HeadlessAppContext::with_platform(
+        Arc::new(CosmicTextSystem::new("Malgun Gothic")),
+        Arc::new(()),
+        || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
+    )
 }
 
-fn render(cx:&mut HeadlessAppContext,handle:WindowHandle<Workspace>,name:&str)->Result<()> {
+fn drag(
+    cx: &mut HeadlessAppContext,
+    handle: WindowHandle<Workspace>,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+) -> Result<()> {
+    // These events are dispatched to the in-memory GPUI test platform.
+    let button = MouseButton::Left;
+    for event in [
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: from,
+            ..Default::default()
+        }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            position: from,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }),
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: to,
+            pressed_button: Some(button),
+            ..Default::default()
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            position: to,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }),
+    ] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.dispatch_event(event, cx);
+        })?;
+    }
+    Ok(())
+}
+
+fn render(cx: &mut HeadlessAppContext, handle: WindowHandle<Workspace>, name: &str) -> Result<()> {
     cx.run_until_parked();
-    cx.update_window(handle.into(),|_,window,cx|window.draw(cx).clear(cx))?;
-    let image=cx.capture_screenshot(handle.into())?;
+    cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    let image = cx.capture_screenshot(handle.into())?;
     std::fs::create_dir_all("target/render-tests")?;
     image.save(format!("target/render-tests/{name}.png"))?;
-    assert!(image.pixels().any(|p|p[2]>165 && p[0]<100));
+    assert!(image.pixels().any(|p| p[2] > 165 && p[0] < 100));
     Ok(())
 }
 
 #[test]
-fn start_and_settings()->Result<()> {
-    let _serial=RENDER.lock().unwrap();
-    let mut cx=context();
-    let root=tempfile::tempdir()?;
-    Preferences{language:Language::Ko,theme:Theme::Light}.save(root.path())?;
-    let assets=Assets::new(Some(root.path().to_owned()))?;
-    let handle=cx.open_window(size(px(1050.),px(660.)),|w,cx|cx.new(|cx|Workspace::new(assets,vec![],w,cx)))?;
-    cx.simulate_window_scale_factor_change(handle.into(),1.);
-    render(&mut cx,handle,"install")?;
-    handle.update(&mut cx,|s,w,cx|s.act(Action::Toggle(Menu::Models),w,cx))?;
-    render(&mut cx,handle,"models")?;
-    handle.update(&mut cx,|s,w,cx|{s.ready=true;s.act(Action::Dismiss,w,cx);})?;
-    render(&mut cx,handle,"empty")?;
-    handle.update(&mut cx,|s,w,cx|{
-        s.act(Action::SetTheme(Theme::Dark),w,cx);
-        s.act(Action::SetLanguage(Language::En),w,cx);
+fn start_and_settings() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let root = tempfile::tempdir()?;
+    Preferences {
+        language: Language::Ko,
+        theme: Theme::Light,
+    }
+    .save(root.path())?;
+    let assets = Assets::new(Some(root.path().to_owned()))?;
+    let handle = cx.open_window(size(px(1050.), px(660.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![], w, cx))
     })?;
-    render(&mut cx,handle,"interface")?;
-    handle.update(&mut cx,|s,w,cx|s.act(Action::Dismiss,w,cx))?;
-    render(&mut cx,handle,"empty-dark-en")?;
-    assert_eq!(Preferences::load(root.path(),gpui::WindowAppearance::Light),Preferences{language:Language::En,theme:Theme::Dark});
+    cx.simulate_window_scale_factor_change(handle.into(), 1.);
+    render(&mut cx, handle, "install")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::Toggle(Menu::Models), w, cx)
+    })?;
+    render(&mut cx, handle, "models")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.ready = true;
+        s.backend = Some("CPU".to_owned());
+        s.act(Action::Dismiss, w, cx);
+    })?;
+    render(&mut cx, handle, "empty")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::SetTheme(Theme::Dark), w, cx);
+        s.act(Action::SetLanguage(Language::En), w, cx);
+    })?;
+    render(&mut cx, handle, "interface")?;
+    handle.update(&mut cx, |s, w, cx| s.act(Action::Dismiss, w, cx))?;
+    render(&mut cx, handle, "empty-dark-en")?;
+    assert_eq!(
+        Preferences::load(root.path(), gpui::WindowAppearance::Light),
+        Preferences {
+            language: Language::En,
+            theme: Theme::Dark
+        }
+    );
+    let dir = root.path().join("alternate");
+    handle.update(&mut cx, |s, _, _| s.use_folder(dir.clone()))??;
+    assert!(root.path().join("storage.json").is_file());
+    assert!(!dir.join("interface.json").exists());
     Ok(())
 }
 
 #[test]
-#[ignore="requires the local models and tests/fixtures.ps1 tmp/fixtures"]
-fn render_recognized_page()->Result<()> {
-    let _serial=RENDER.lock().unwrap();
-    let mut cx=context();
-    let assets=Assets::new(None)?;
-    let inputs=vec![PathBuf::from("tmp/fixtures/report.png"),PathBuf::from("tmp/fixtures/한글 日本語.png")];
-    let handle=cx.open_window(size(px(1370.),px(913.)),|w,cx|cx.new(|cx|Workspace::new(assets,inputs,w,cx)))?;
-    cx.simulate_window_scale_factor_change(handle.into(),1.);
-    handle.update(&mut cx,|s,w,_|{s.ui=Preferences{language:Language::Ko,theme:Theme::Light};s.ui.apply(w);})?;
-    await_work(&mut cx,handle)?;
-    render(&mut cx,handle,"opened")?;
-    handle.update(&mut cx,|s,w,cx|s.act(Action::Run,w,cx))?;
-    await_work(&mut cx,handle)?;
-    handle.update(&mut cx,|s,_,_|{
-        assert!(!s.error,"{}",s.message);
+#[ignore = "requires the local models and tests/fixtures.ps1 tmp/fixtures"]
+fn render_recognized_page() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let assets = Assets::new(None)?;
+    let inputs = vec![
+        PathBuf::from("tmp/fixtures/report.png"),
+        PathBuf::from("tmp/fixtures/한글 日本語.png"),
+    ];
+    let config = tempfile::tempdir()?;
+    let handle = cx.open_window(size(px(1370.), px(913.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, config.path().to_owned(), inputs, w, cx))
+    })?;
+    cx.simulate_window_scale_factor_change(handle.into(), 1.);
+    handle.update(&mut cx, |s, w, _| {
+        s.ui = Preferences {
+            language: Language::Ko,
+            theme: Theme::Light,
+        };
+        s.ui.apply(w);
+    })?;
+    await_work(&mut cx, handle)?;
+    render(&mut cx, handle, "opened")?;
+    let start = Instant::now();
+    while handle.update(&mut cx, |s, _, _| s.loading.is_some())? {
+        cx.run_until_parked();
+        assert!(start.elapsed() < Duration::from_secs(180));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    handle.update(&mut cx, |s, _, _| {
+        assert!(s.backend.is_some(), "{:?}", s.model_error)
+    })?;
+    render(&mut cx, handle, "ready")?;
+    handle.update(&mut cx, |s, w, cx| s.act(Action::Run, w, cx))?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, _, _| {
+        assert!(!s.error, "{}", s.message);
         assert!(s.page().unwrap().text().contains("日本語"));
     })?;
-    render(&mut cx,handle,"results")?;
-    handle.update(&mut cx,|s,w,cx|s.act(Action::SelectBlock(3,true),w,cx))?;
-    render(&mut cx,handle,"selected")?;
-    handle.update(&mut cx,|s,w,cx|s.act(Action::Toggle(Menu::Batch),w,cx))?;
-    render(&mut cx,handle,"batch")?;
-    handle.update(&mut cx,|s,w,cx|{
-        s.act(Action::Boxes(Boxes::Characters),w,cx);
-        s.act(Action::Raw(true),w,cx);
-        s.act(Action::Zoom(1),w,cx);
+    render(&mut cx, handle, "results")?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert_eq!(s.tab, Tab::Html);
+        assert!(s.backend.is_some());
+        s.act(Action::View(Tab::Blocks), w, cx);
+        s.act(Action::SelectBlock(3, true), w, cx)
     })?;
-    render(&mut cx,handle,"markdown")?;
-    handle.update(&mut cx,|s,w,cx|s.act(Action::Toggle(Menu::Save),w,cx))?;
-    render(&mut cx,handle,"save")?;
-    handle.update(&mut cx,|s,w,cx|{
-        s.ui=Preferences{language:Language::En,theme:Theme::Dark};
+    render(&mut cx, handle, "selected")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::Toggle(Menu::Batch), w, cx)
+    })?;
+    render(&mut cx, handle, "batch")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::Boxes(Boxes::Characters), w, cx);
+        s.act(Action::View(Tab::Markdown), w, cx);
+        s.act(Action::Zoom(1), w, cx);
+    })?;
+    render(&mut cx, handle, "markdown")?;
+    handle.update(&mut cx, |s, w, cx| s.act(Action::Toggle(Menu::Save), w, cx))?;
+    render(&mut cx, handle, "save")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.ui = Preferences {
+            language: Language::En,
+            theme: Theme::Dark,
+        };
         s.ui.apply(w);
-        s.act(Action::Raw(false),w,cx);
-        s.act(Action::Fit,w,cx);
-        s.act(Action::Boxes(Boxes::Lines),w,cx);
-        s.message="Ready".to_owned();
+        s.act(Action::View(Tab::Html), w, cx);
+        s.act(Action::Fit, w, cx);
+        s.act(Action::Boxes(Boxes::Lines), w, cx);
+        s.message.clear();
     })?;
-    render(&mut cx,handle,"dark-results")?;
+    render(&mut cx, handle, "dark-results")?;
+    let (from, to, old) = handle.update(&mut cx, |s, _, _| {
+        let r = s.interaction.paper.get();
+        let at = |x: f32, y: f32| {
+            r.origin + point(r.size.width * (x / 1340.), r.size.height * (y / 1690.))
+        };
+        (
+            at(480., 900.),
+            at(825., 1014.),
+            s.page().unwrap().markdown(),
+        )
+    })?;
+    drag(&mut cx, handle, from, to)?;
+    render(&mut cx, handle, "selection")?;
+    handle.update(&mut cx, |s, w, cx| {
+        let [x, y, _, _] = s.interaction.selection.expect("selection hit").bounds();
+        assert!((x - 480.).abs() < 2. && (y - 900.).abs() < 2.);
+        s.act(Action::Retry(Mode::Formula), w, cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(!s.error, "{}", s.message);
+        assert!(s.entries[0].undo.is_some());
+        let page = s.page().unwrap();
+        assert_eq!(page.blocks.iter().filter(|b| b.is_formula()).count(), 1);
+        assert!(page.markdown().contains("Busan") && page.markdown().contains("東京"));
+        assert_eq!(s.generation, 1);
+        s.act(Action::Undo, w, cx);
+        assert_eq!(s.page().unwrap().markdown(), old);
+        for _ in 0..4 {
+            s.act(Action::Zoom(1), w, cx);
+        }
+    })?;
+    render(&mut cx, handle, "zoom")?;
+    let (horizontal, vertical, doc) = handle.update(&mut cx, |s, _, _| {
+        let scroll = &s.preview_scroll;
+        let max = scroll.max_offset();
+        assert!(max.x > px(0.) && max.y > px(0.), "{max:?}");
+        let view = scroll.bounds();
+        (
+            point(view.left() + px(16.), view.bottom() - px(6.)),
+            point(view.right() - px(6.), view.top() + px(16.)),
+            s.entries[0].doc.clone().unwrap(),
+        )
+    })?;
+    drag(
+        &mut cx,
+        handle,
+        horizontal,
+        horizontal + point(px(120.), px(0.)),
+    )?;
+    drag(&mut cx, handle, vertical, vertical + point(px(0.), px(92.)))?;
+    render(&mut cx, handle, "scrolled")?;
+    handle.update(&mut cx, |s, w, cx| {
+        let offset = s.preview_scroll.offset();
+        assert!(offset.x < px(0.) && offset.y < px(0.), "{offset:?}");
+        s.act(Action::Run, w, cx);
+        assert!(s.busy.is_none());
+        s.discover(vec![PathBuf::from("tmp/fixtures/table.png")], cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert_eq!(s.pending(), 1);
+        s.act(Action::Run, w, cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, _, _| {
+        assert_eq!(s.pending(), 0);
+        assert_eq!(s.generation, 1);
+        assert!(Arc::ptr_eq(&doc, s.entries[0].doc.as_ref().unwrap()));
+        assert!(s.page().unwrap().text().contains("Busan"));
+    })?;
     Ok(())
 }
 
-fn await_work(cx:&mut HeadlessAppContext,handle:WindowHandle<Workspace>)->Result<()> {
-    let start=Instant::now();
+fn await_work(cx: &mut HeadlessAppContext, handle: WindowHandle<Workspace>) -> Result<()> {
+    let start = Instant::now();
     loop {
         cx.run_until_parked();
-        let ready=handle.update(cx,|s,_,_|s.busy.is_none() && (s.preview.is_some()||s.preview_error.is_some()||s.error))?;
-        if ready {break;}
-        assert!(start.elapsed()<Duration::from_secs(210));
+        let ready = handle.update(cx, |s, _, _| {
+            s.busy.is_none() && (s.preview.is_some() || s.preview_error.is_some() || s.error)
+        })?;
+        if ready {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(210));
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())

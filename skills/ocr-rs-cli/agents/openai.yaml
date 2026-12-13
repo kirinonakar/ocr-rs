@@ -1,0 +1,4 @@
+interface:
+  display_name: "ocr-rs CLI"
+  short_description: "Local OCR for PDFs, images, formulas, tables and charts"
+  default_prompt: "Use $ocr-rs-cli to recognize my PDF or images locally and save the results."

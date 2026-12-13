@@ -1,109 +1,482 @@
-use ocr_rs::message;
-use ocr_rs::locale::tr;
-use super::preferences::{Palette,Theme};
+use super::preferences::{Palette, Theme};
+use super::{
+    components::*,
+    state::*,
+    view::{HEAD, SPLIT, TOOLBAR, device_name, mode_name},
+};
+use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb, rgba};
 use ocr_rs::locale::Language;
-use super::{components::*,state::*,view::{TOOLBAR,HEAD,SPLIT,device_name,mode_name}};
-use gpui::{prelude::*,div,px,rgb,rgba,Context,Div,Stateful,FontWeight};
-use ocr_rs::{Format,inference::{Mode,Device}};
+use ocr_rs::locale::tr;
+use ocr_rs::message;
+use ocr_rs::{
+    Format,
+    inference::{Device, Mode},
+};
 
-fn outputs()->[(Format,&'static str,Icon);5] {[
-    (Format::Md,"Markdown",Icon::Code),
-    (Format::Html,tr("위치 보존 HTML", "Positioned HTML"),Icon::Layers),
-    (Format::Pdf,tr("검색 가능한 PDF", "Searchable PDF"),Icon::Doc),
-    (Format::Txt,tr("일반 텍스트", "Plain text"),Icon::Text),
-    (Format::Json,tr("영역 좌표 JSON", "JSON with boxes"),Icon::Boxes),
-]}
-
-fn item(pal:Palette,action:Action,caption:&str,symbol:Icon,selected:bool,cx:&mut Context<Workspace>)->Stateful<Div> {
-    let color=if selected {pal.accent}else{pal.secondary};
-    press(caption.to_owned(),action,true,cx)
-        .w_full().h(px(37.)).px(px(10.)).gap(px(10.)).rounded(px(6.))
-        .when(selected,|d|d.bg(rgb(pal.selected)))
-        .hover(move |d|d.bg(rgb(pal.backdrop)))
-        .child(icon(symbol,16.,color))
-        .child(label(caption,13.,color).flex_1().min_w(px(0.)).truncate())
-        .when(selected,|d|d.child(icon(Icon::Check,15.,pal.accent)))
+fn outputs() -> [(Format, &'static str, Icon); 5] {
+    [
+        (Format::Md, "Markdown", Icon::Code),
+        (
+            Format::Html,
+            tr("위치 보존 HTML", "Positioned HTML"),
+            Icon::Layers,
+        ),
+        (
+            Format::Pdf,
+            tr("검색 가능한 PDF", "Searchable PDF"),
+            Icon::Doc,
+        ),
+        (Format::Txt, tr("일반 텍스트", "Plain text"), Icon::Text),
+        (
+            Format::Json,
+            tr("영역 좌표 JSON", "JSON with boxes"),
+            Icon::Boxes,
+        ),
+    ]
 }
 
-fn group(pal:Palette,name:&str)->Div {label(name,12.,pal.muted).font_weight(FontWeight::SEMIBOLD).px(px(10.)).py(px(7.))}
+fn item(
+    pal: Palette,
+    action: Action,
+    caption: &str,
+    symbol: Icon,
+    selected: bool,
+    cx: &mut Context<Workspace>,
+) -> Stateful<Div> {
+    let color = if selected { pal.accent } else { pal.secondary };
+    press(caption.to_owned(), action, true, cx)
+        .w_full()
+        .h(px(37.))
+        .px(px(10.))
+        .gap(px(10.))
+        .rounded(px(6.))
+        .when(selected, |d| d.bg(rgb(pal.selected)))
+        .hover(move |d| d.bg(rgb(pal.backdrop)))
+        .child(icon(symbol, 16., color))
+        .child(label(caption, 13., color).flex_1().min_w(px(0.)).truncate())
+        .when(selected, |d| d.child(icon(Icon::Check, 15., pal.accent)))
+}
+
+fn group(pal: Palette, name: &str) -> Div {
+    label(name, 12., pal.muted)
+        .font_weight(FontWeight::SEMIBOLD)
+        .px(px(10.))
+        .py(px(7.))
+}
 
 impl Workspace {
-    pub fn menu_view(&self,which:Menu,w:f32,h:f32,tabs:f32,cx:&mut Context<Self>)->impl IntoElement {
-        let pal=self.ui.theme.palette();
-        let modal=matches!(which,Menu::Models|Menu::Batch);
-        let base=col().id("popover").absolute().w(px(225.)).rounded(px(10.)).shadow_lg()
-            .border_1().border_color(rgb(pal.divider)).bg(rgb(pal.surface)).p(px(6.)).gap(px(2.))
-            .occlude().on_click(|_,_,cx|cx.stop_propagation());
-        let top=px(TOOLBAR-7.);
-        let panel=match which {
-            Menu::Interface=>base.right(px(168.)).top(top).w(px(236.))
-                .child(group(pal,tr("표시 언어", "Language")))
-                .child(item(pal,Action::SetLanguage(Language::Ko),"한국어",Icon::Language,self.ui.language==Language::Ko,cx))
-                .child(item(pal,Action::SetLanguage(Language::En),"English",Icon::Language,self.ui.language==Language::En,cx))
-                .child(group(pal,tr("테마", "Theme")))
-                .child(item(pal,Action::SetTheme(Theme::Light),tr("라이트", "Light"),Icon::Sun,self.ui.theme==Theme::Light,cx))
-                .child(item(pal,Action::SetTheme(Theme::Dark),tr("다크", "Dark"),Icon::Moon,self.ui.theme==Theme::Dark,cx)),
-            Menu::Mode=>base.left(px(370.)).top(top)
-                .child(group(pal,tr("문서 분석", "Document analysis")))
-                .child(item(pal,Action::Mode(Mode::Auto),tr("자동 분석", "Auto layout"),Icon::Layers,self.settings.mode==Mode::Auto,cx))
-                .child(group(pal,tr("페이지 전체 인식", "Whole page")))
-                .children([(Mode::Spotting,Icon::Boxes),(Mode::Text,Icon::Text),(Mode::Formula,Icon::Formula),
-                    (Mode::Table,Icon::Table),(Mode::Chart,Icon::Chart),(Mode::Seal,Icon::Scan)]
-                    .map(|(m,i)|item(pal,Action::Mode(m),mode_name(m),i,m==self.settings.mode,cx))),
-            Menu::Device=>base.left(px(500.)).top(top)
-                .child(group(pal,tr("PaddleOCR-VL 연산 장치", "PaddleOCR-VL device")))
-                .children([Device::Auto,Device::Cpu,Device::Gpu].map(|d|item(pal,Action::Device(d),
-                    if d==Device::Gpu {"GPU · Vulkan"}else{device_name(d)},Icon::Cpu,d==self.settings.device,cx)))
-                .child(group(pal,tr("PDF 렌더링 해상도", "PDF resolution")))
-                .children([144,180,240,300].map(|dpi|item(pal,Action::Dpi(dpi),&format!("{dpi} DPI"),Icon::Doc,dpi==self.settings.dpi,cx))),
-            Menu::Boxes=>base.left(px(w*SPLIT-318.)).top(px(TOOLBAR+tabs+HEAD-9.))
-                .child(group(pal,tr("원본 위에 표시", "Show on original")))
-                .children([(Boxes::Lines,tr("글줄 위치", "Text lines")),(Boxes::Regions,tr("문서 영역", "Document regions")),(Boxes::Characters,tr("글자별 위치 (추정)", "Characters (estimated)")),(Boxes::Off,tr("표시 안 함", "Off"))]
-                    .map(|(b,s)|item(pal,Action::Boxes(b),s,Icon::Boxes,b==self.boxes,cx))),
-            Menu::Save=>base.right(px(15.)).top(px(TOOLBAR+tabs+HEAD-9.)).w(px(245.))
-                .child(group(pal,tr("현재 문서 전체 저장", "Save entire document")))
-                .children(outputs().map(|(f,name,i)|item(pal,Action::Save(f),name,i,false,cx)
-                    .child(label(format!(".{}",f.ext()),12.,pal.muted)))),
-            Menu::Files=>base.left(px(12.)).top(px(TOOLBAR+tabs-4.)).w(px(330.))
-                .child(group(pal,tr("파일 목록", "Files")))
-                .child(col().id("queue").max_h(px(h-244.)).overflow_y_scroll()
-                    .children(self.entries.iter().enumerate().map(|(i,e)|{
-                        press(("entry",i),Action::Select(i),true,cx).w_full().h(px(37.)).px(px(10.)).gap(px(10.)).rounded(px(6.))
-                            .when(self.selected==i,|d|d.bg(rgb(pal.selected))).hover(move |d|d.bg(rgb(pal.backdrop)))
-                            .child(icon(Icon::Doc,16.,if self.selected==i{pal.accent}else{pal.muted}))
-                            .child(label(e.name(),13.,pal.ink).flex_1().min_w(px(0.)).truncate())
-                            .when(e.error.is_some(),|d|d.child(icon(Icon::Alert,14.,pal.red)))
-                            .when(e.doc.is_some(),|d|d.child(icon(Icon::Check,14.,pal.green)))
-                    })))
-                .child(button(pal,Action::CloseAll,Some(Icon::Trash),tr("목록 비우기", "Clear list"),Style::Quiet,self.busy.is_none(),cx).w_full()),
-            Menu::Models=>{
-                let mut content=base.w(px(438.)).left(px((w-438.)/2.)).top(px((h-424.)/2.)).p(px(22.)).gap(px(11.))
-                    .child(row().gap(px(8.)).child(icon(Icon::Layers,20.,pal.accent)).child(title(pal,tr("모델 관리", "Models"))).child(spacer()).child(square(pal,"dismiss",Action::Dismiss,Icon::Close,true,cx)))
-                    .child(label("PaddleOCR-VL 1.8  ·  PP-DocLayoutV4",16.,pal.ink).font_weight(FontWeight::SEMIBOLD));
-                for file in self.assets.status(){
-                    content=content.child(row().gap(px(9.)).child(dot(if file.ready{pal.green}else{pal.warning}))
-                        .child(label(file.name,13.,pal.secondary).flex_1().truncate())
-                        .child(label(format!("{:.0} MB",file.bytes as f64/1e6),12.,pal.muted)));
+    pub fn menu_view(
+        &self,
+        which: Menu,
+        w: f32,
+        h: f32,
+        tabs: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pal = self.ui.theme.palette();
+        let modal = matches!(which, Menu::Models | Menu::Batch);
+        let base = col()
+            .id("popover")
+            .absolute()
+            .w(px(225.))
+            .rounded(px(10.))
+            .shadow_lg()
+            .border_1()
+            .border_color(rgb(pal.divider))
+            .bg(rgb(pal.surface))
+            .p(px(6.))
+            .gap(px(2.))
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation());
+        let top = px(TOOLBAR - 7.);
+        let panel = match which {
+            Menu::Interface => base
+                .right(px(168.))
+                .top(top)
+                .w(px(264.))
+                .child(group(pal, tr("표시 언어", "Language")))
+                .child(item(
+                    pal,
+                    Action::SetLanguage(Language::Ko),
+                    "한국어",
+                    Icon::Language,
+                    self.ui.language == Language::Ko,
+                    cx,
+                ))
+                .child(item(
+                    pal,
+                    Action::SetLanguage(Language::En),
+                    "English",
+                    Icon::Language,
+                    self.ui.language == Language::En,
+                    cx,
+                ))
+                .child(group(pal, tr("테마", "Theme")))
+                .child(item(
+                    pal,
+                    Action::SetTheme(Theme::Light),
+                    tr("라이트", "Light"),
+                    Icon::Sun,
+                    self.ui.theme == Theme::Light,
+                    cx,
+                ))
+                .child(item(
+                    pal,
+                    Action::SetTheme(Theme::Dark),
+                    tr("다크", "Dark"),
+                    Icon::Moon,
+                    self.ui.theme == Theme::Dark,
+                    cx,
+                ))
+                .child(group(pal, tr("MCP 기본 설정", "MCP configuration")))
+                .child(item(
+                    pal,
+                    Action::Mcp(false),
+                    tr("MCP 설정 복사 · JSON", "Copy MCP config · JSON"),
+                    Icon::Copy,
+                    false,
+                    cx,
+                ))
+                .child(item(
+                    pal,
+                    Action::Mcp(true),
+                    tr("Codex 설정 복사 · TOML", "Copy Codex config · TOML"),
+                    Icon::Copy,
+                    false,
+                    cx,
+                ))
+                .child(item(
+                    pal,
+                    Action::Toggle(Menu::Models),
+                    tr("모델 폴더 관리", "Model folder"),
+                    Icon::Folder,
+                    false,
+                    cx,
+                )),
+            Menu::Region => base
+                .left(px(135.))
+                .bottom(px(110.))
+                .child(group(pal, tr("선택 영역 재인식", "Recognize selection")))
+                .children(
+                    [
+                        (Mode::Auto, Icon::Layers),
+                        (Mode::Spotting, Icon::Boxes),
+                        (Mode::Text, Icon::Text),
+                        (Mode::Formula, Icon::Formula),
+                        (Mode::Table, Icon::Table),
+                        (Mode::Chart, Icon::Chart),
+                        (Mode::Seal, Icon::Scan),
+                    ]
+                    .map(|(m, i)| {
+                        item(
+                            pal,
+                            Action::Retry(m),
+                            mode_name(m),
+                            i,
+                            m == self.settings.mode,
+                            cx,
+                        )
+                    }),
+                ),
+            Menu::Mode => base
+                .left(px(370.))
+                .top(top)
+                .child(group(pal, tr("문서 분석", "Document analysis")))
+                .child(item(
+                    pal,
+                    Action::Mode(Mode::Auto),
+                    tr("자동 분석", "Auto layout"),
+                    Icon::Layers,
+                    self.settings.mode == Mode::Auto,
+                    cx,
+                ))
+                .child(group(pal, tr("페이지 전체 인식", "Whole page")))
+                .children(
+                    [
+                        (Mode::Spotting, Icon::Boxes),
+                        (Mode::Text, Icon::Text),
+                        (Mode::Formula, Icon::Formula),
+                        (Mode::Table, Icon::Table),
+                        (Mode::Chart, Icon::Chart),
+                        (Mode::Seal, Icon::Scan),
+                    ]
+                    .map(|(m, i)| {
+                        item(
+                            pal,
+                            Action::Mode(m),
+                            mode_name(m),
+                            i,
+                            m == self.settings.mode,
+                            cx,
+                        )
+                    }),
+                ),
+            Menu::Device => base
+                .left(px(500.))
+                .top(top)
+                .child(group(
+                    pal,
+                    tr("PaddleOCR-VL 연산 장치", "PaddleOCR-VL device"),
+                ))
+                .children([Device::Auto, Device::Cpu, Device::Gpu].map(|d| {
+                    item(
+                        pal,
+                        Action::Device(d),
+                        if d == Device::Gpu {
+                            "GPU · Vulkan"
+                        } else {
+                            device_name(d)
+                        },
+                        Icon::Cpu,
+                        d == self.settings.device,
+                        cx,
+                    )
+                }))
+                .child(group(pal, tr("PDF 렌더링 해상도", "PDF resolution")))
+                .children([144, 180, 240, 300].map(|dpi| {
+                    item(
+                        pal,
+                        Action::Dpi(dpi),
+                        &format!("{dpi} DPI"),
+                        Icon::Doc,
+                        dpi == self.settings.dpi,
+                        cx,
+                    )
+                })),
+            Menu::Boxes => base
+                .left(px(w * SPLIT - 318.))
+                .top(px(TOOLBAR + tabs + HEAD - 9.))
+                .child(group(pal, tr("원본 위에 표시", "Show on original")))
+                .children(
+                    [
+                        (Boxes::Lines, tr("글줄 위치", "Text lines")),
+                        (Boxes::Regions, tr("문서 영역", "Document regions")),
+                        (
+                            Boxes::Characters,
+                            tr("글자별 위치 (추정)", "Characters (estimated)"),
+                        ),
+                        (Boxes::Off, tr("표시 안 함", "Off")),
+                    ]
+                    .map(|(b, s)| item(pal, Action::Boxes(b), s, Icon::Boxes, b == self.boxes, cx)),
+                ),
+            Menu::Save => base
+                .right(px(15.))
+                .top(px(TOOLBAR + tabs + HEAD - 9.))
+                .w(px(245.))
+                .child(group(
+                    pal,
+                    tr("현재 문서 전체 저장", "Save entire document"),
+                ))
+                .children(outputs().map(|(f, name, i)| {
+                    item(pal, Action::Save(f), name, i, false, cx).child(label(
+                        format!(".{}", f.ext()),
+                        12.,
+                        pal.muted,
+                    ))
+                })),
+            Menu::Files => base
+                .left(px(12.))
+                .top(px(TOOLBAR + tabs - 4.))
+                .w(px(330.))
+                .child(group(pal, tr("파일 목록", "Files")))
+                .child(
+                    col()
+                        .id("queue")
+                        .max_h(px(h - 244.))
+                        .overflow_y_scroll()
+                        .children(self.entries.iter().enumerate().map(|(i, e)| {
+                            press(("entry", i), Action::Select(i), true, cx)
+                                .w_full()
+                                .h(px(37.))
+                                .px(px(10.))
+                                .gap(px(10.))
+                                .rounded(px(6.))
+                                .when(self.selected == i, |d| d.bg(rgb(pal.selected)))
+                                .hover(move |d| d.bg(rgb(pal.backdrop)))
+                                .child(icon(
+                                    Icon::Doc,
+                                    16.,
+                                    if self.selected == i {
+                                        pal.accent
+                                    } else {
+                                        pal.muted
+                                    },
+                                ))
+                                .child(
+                                    label(e.name(), 13., pal.ink)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate(),
+                                )
+                                .when(e.error.is_some(), |d| {
+                                    d.child(icon(Icon::Alert, 14., pal.red))
+                                })
+                                .when(e.doc.is_some(), |d| {
+                                    d.child(icon(Icon::Check, 14., pal.green))
+                                })
+                        })),
+                )
+                .child(
+                    button(
+                        pal,
+                        Action::CloseAll,
+                        Some(Icon::Trash),
+                        tr("목록 비우기", "Clear list"),
+                        Style::Quiet,
+                        self.busy.is_none(),
+                        cx,
+                    )
+                    .w_full(),
+                ),
+            Menu::Models => {
+                let mut content = base
+                    .w(px(468.))
+                    .left(px((w - 468.) / 2.))
+                    .top(px((h - 478.) / 2.))
+                    .p(px(22.))
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon(Icon::Layers, 20., pal.accent))
+                            .child(title(pal, tr("모델 관리", "Models")))
+                            .child(spacer())
+                            .child(square(
+                                pal,
+                                "dismiss",
+                                Action::Dismiss,
+                                Icon::Close,
+                                true,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        label("PaddleOCR-VL 1.8  ·  PP-DocLayoutV4", 16., pal.ink)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    );
+                for file in self.assets.status() {
+                    content = content.child(
+                        row()
+                            .gap(px(9.))
+                            .child(dot(if file.ready { pal.green } else { pal.warning }))
+                            .child(label(file.name, 13., pal.secondary).flex_1().truncate())
+                            .child(label(
+                                format!("{:.0} MB", file.bytes as f64 / 1e6),
+                                12.,
+                                pal.muted,
+                            )),
+                    );
                 }
-                content.child(label(self.assets.root.display().to_string(),12.,pal.muted).p(px(9.)).bg(rgb(pal.pale)).rounded(px(7.)))
+                content.child(label(self.assets.root.display().to_string(),12.,pal.secondary).p(px(9.)).bg(rgb(pal.pale)).rounded(px(7.)).line_clamp(2))
+                    .child(row().gap(px(8.))
+                        .child(button(pal,Action::ChangeFolder,Some(Icon::Folder),tr("폴더 변경","Change folder"),Style::Outline,self.busy.is_none(),cx).flex_1())
+                        .child(button(pal,Action::RevealFolder,Some(Icon::Folder),tr("모델 폴더 열기","Open model folder"),Style::Outline,true,cx).flex_1()))
+                    .when(self.model_error.is_some(),|d|d.child(button(pal,Action::Reload,Some(Icon::Cpu),tr("모델 다시 로드","Reload models"),Style::Danger,self.busy.is_none(),cx)))
                     .child(label(tr("다운로드한 파일의 SHA-256을 검사합니다. 문서는 이 PC에서 처리합니다.", "Downloads are verified with SHA-256. All document processing stays on this PC."),12.,pal.secondary).line_height(px(20.)))
                     .child(button(pal,Action::Install,Some(Icon::Download),if self.ready{tr("검증 및 복구", "Verify and repair")}else{tr("다운로드  ·  약 2.1 GB", "Download  ·  ~2.1 GB")},Style::Solid,self.busy.is_none(),cx).mt(px(6.)).w_full().h(px(39.)))
             }
-            Menu::Batch=>{
-                let reuse=self.can_save_all();
-                base.w(px(390.)).left(px((w-390.)/2.)).top(px((h-416.)/2.)).p(px(19.)).gap(px(6.))
-                    .child(row().gap(px(8.)).child(icon(Icon::Stack,20.,pal.accent)).child(title(pal,message!("일괄 작업 · 문서 {}개", "Batch · {} documents",self.entries.len())))
-                        .child(spacer()).child(square(pal,"dismiss",Action::Dismiss,Icon::Close,true,cx)))
-                    .child(label(if reuse{tr("완료된 결과를 파일별로 저장합니다.", "Save the completed results as separate files.")}else{tr("모든 문서를 인식하고 파일별로 저장합니다.", "Recognize all documents and save each one.")},13.,pal.muted).mb(px(7.)))
-                    .children(outputs().map(|(f,name,i)|item(pal,Action::Include(f),name,i,self.formats.contains(&f),cx)))
-                    .child(label(tr("같은 이름이 있으면 뒤에 번호를 붙입니다.", "Duplicate file names get a number suffix."),12.,pal.muted).my(px(6.)))
-                    .child(button(pal,Action::Batch,Some(Icon::Folder),if reuse{tr("폴더 선택 후 저장", "Choose folder and save")}else{tr("폴더 선택 후 인식 및 저장", "Choose folder and run")},Style::Solid,!self.formats.is_empty(),cx).w_full().h(px(40.)))
+            Menu::Batch => {
+                let reuse = self.can_save_all();
+                base.w(px(390.))
+                    .left(px((w - 390.) / 2.))
+                    .top(px((h - 416.) / 2.))
+                    .p(px(19.))
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon(Icon::Stack, 20., pal.accent))
+                            .child(title(
+                                pal,
+                                message!(
+                                    "일괄 작업 · 문서 {}개",
+                                    "Batch · {} documents",
+                                    self.entries.len()
+                                ),
+                            ))
+                            .child(spacer())
+                            .child(square(
+                                pal,
+                                "dismiss",
+                                Action::Dismiss,
+                                Icon::Close,
+                                true,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        label(
+                            if reuse {
+                                tr(
+                                    "완료된 결과를 파일별로 저장합니다.",
+                                    "Save the completed results as separate files.",
+                                )
+                            } else {
+                                tr(
+                                    "완료된 결과는 유지하고 남은 문서만 인식합니다.",
+                                    "Only pending documents will be recognized.",
+                                )
+                            },
+                            13.,
+                            pal.muted,
+                        )
+                        .mb(px(7.)),
+                    )
+                    .children(outputs().map(|(f, name, i)| {
+                        item(
+                            pal,
+                            Action::Include(f),
+                            name,
+                            i,
+                            self.formats.contains(&f),
+                            cx,
+                        )
+                    }))
+                    .child(
+                        label(
+                            tr(
+                                "같은 이름이 있으면 뒤에 번호를 붙입니다.",
+                                "Duplicate file names get a number suffix.",
+                            ),
+                            12.,
+                            pal.muted,
+                        )
+                        .my(px(6.)),
+                    )
+                    .child(
+                        button(
+                            pal,
+                            Action::Batch,
+                            Some(Icon::Folder),
+                            if reuse {
+                                tr("폴더 선택 후 저장", "Choose folder and save")
+                            } else {
+                                tr("폴더 선택 후 인식 및 저장", "Choose folder and run")
+                            },
+                            Style::Solid,
+                            !self.formats.is_empty(),
+                            cx,
+                        )
+                        .w_full()
+                        .h(px(40.)),
+                    )
             }
         };
-        div().absolute().inset_0().size_full()
-            .child(div().id("scrim").absolute().inset_0().occlude()
-                .when(modal,|d|d.bg(rgba(0x17263f4d)))
-                .on_click(cx.listener(|this,_,window,cx|this.act(Action::Dismiss,window,cx))))
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .child(
+                div()
+                    .id("scrim")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .when(modal, |d| d.bg(rgba(0x17263f4d)))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.act(Action::Dismiss, window, cx)),
+                    ),
+            )
             .child(panel)
     }
 }

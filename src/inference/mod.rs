@@ -1,8 +1,11 @@
+mod chart;
+mod correction;
+mod engine;
 mod ffi;
 mod layout;
 mod order;
+mod refine;
 mod structure;
-mod engine;
 pub use engine::Engine;
 mod vl;
 
@@ -11,12 +14,26 @@ use serde::{Deserialize, Serialize};
 pub use vl::Recognizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum, Default)]
-#[serde(rename_all="lowercase")]
-pub enum Device { #[default] Auto, Cpu, Gpu }
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ValueEnum, Default)]
-#[serde(rename_all="lowercase")]
-pub enum Mode { #[default] Auto, Text, Formula, Table, Chart, Spotting, Seal }
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Auto,
+    Text,
+    Formula,
+    Table,
+    Chart,
+    Spotting,
+    Seal,
+}
 
 impl Mode {
     pub fn prompt(self) -> &'static str {

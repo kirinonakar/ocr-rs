@@ -1,173 +1,334 @@
-use crate::{Line,Quad};
+use crate::{Line, Quad};
 use regex::Regex;
 use std::sync::LazyLock;
 
 /// VL 1.8 returns four normalized corner pairs following each line of text.
-pub(super) fn spots(raw:&str, bounds:Quad) -> Vec<Line> {
-    static GROUP:LazyLock<Regex>=LazyLock::new(||Regex::new(r"(?:<\|LOC_[0-9]{1,4}\|>\s*){8}").unwrap());
-    static VALUE:LazyLock<Regex>=LazyLock::new(||Regex::new(r"[0-9]+").unwrap());
-    let mut lines=Vec::new();
-    let mut start=0;
+pub(super) fn spots(raw: &str, bounds: Quad) -> Vec<Line> {
+    static GROUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:<\|LOC_[0-9]{1,4}\|>\s*){8}").unwrap());
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+").unwrap());
+    let mut lines = Vec::new();
+    let mut start = 0;
     for group in GROUP.find_iter(raw) {
-        let text=raw[start..group.start()].replace("<|TEXT_START|>","").replace("<|TEXT_END|>","")
-            .replace("<|LOC_BEGIN|>","").replace("<|LOC_END|>","");
-        start=group.end();
-        let text=text.trim();
-        if text.is_empty() || text.contains("<|LOC_") {continue;}
-        let mut numbers=VALUE.find_iter(group.as_str()).map(|m|m.as_str().parse::<f32>().unwrap().min(1000.)/1000.);
-        let unit=Quad(std::array::from_fn(|_|[numbers.next().unwrap(),numbers.next().unwrap()]));
-        let quad=bounds.map(unit);
-        if quad.valid() {lines.push(Line{text:text.to_owned(),quad,estimated:false});}
+        let text = raw[start..group.start()]
+            .replace("<|TEXT_START|>", "")
+            .replace("<|TEXT_END|>", "")
+            .replace("<|LOC_BEGIN|>", "")
+            .replace("<|LOC_END|>", "");
+        start = group.end();
+        let text = text.trim();
+        if text.is_empty() || text.contains("<|LOC_") {
+            continue;
+        }
+        let mut numbers = VALUE
+            .find_iter(group.as_str())
+            .map(|m| m.as_str().parse::<f32>().unwrap().min(1000.) / 1000.);
+        let unit = Quad(std::array::from_fn(|_| {
+            [numbers.next().unwrap(), numbers.next().unwrap()]
+        }));
+        let quad = bounds.map(unit);
+        if quad.valid() {
+            lines.push(Line {
+                text: text.to_owned(),
+                quad,
+                estimated: false,
+            });
+        }
     }
     lines
 }
 
-pub(super) fn estimate_lines(text:&str, bounds:Quad)->Vec<Line> {
-    let spans=text.lines().filter(|s|!s.trim().is_empty()).collect::<Vec<_>>();
-    let height=1./spans.len().max(1) as f32;
-    spans.iter().enumerate().map(|(i,text)| Line{
-        text:text.trim().to_string(), estimated:true,
-        quad:bounds.map(Quad::rect(0.,i as f32*height,1.,height)),
-    }).collect()
+pub(super) fn estimate_lines(text: &str, bounds: Quad) -> Vec<Line> {
+    let spans = text
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>();
+    let height = 1. / spans.len().max(1) as f32;
+    spans
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Line {
+            text: text.trim().to_string(),
+            estimated: true,
+            quad: bounds.map(Quad::rect(0., i as f32 * height, 1., height)),
+        })
+        .collect()
 }
 
-pub(super) fn join_spots(lines:&[Line])->String {
-    let mut out=String::new();
-    for (i,line) in lines.iter().enumerate() {
-        if i>0 {
-            let [_,t,right,b]=lines[i-1].quad.bounds();
-            let [x,y,_,bottom]=line.quad.bounds();
-            let height=(b-t).min(bottom-y);
-            let same_row=b.min(bottom)-t.max(y)>height*0.6 && x>=right-height*0.25;
-            out.push(if same_row {' '} else {'\n'});
+pub(super) fn join_spots(lines: &[Line]) -> String {
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            let [_, t, right, b] = lines[i - 1].quad.bounds();
+            let [x, y, _, bottom] = line.quad.bounds();
+            let height = (b - t).min(bottom - y);
+            let same_row = b.min(bottom) - t.max(y) > height * 0.6 && x >= right - height * 0.25;
+            out.push(if same_row { ' ' } else { '\n' });
         }
         out.push_str(&line.text);
     }
     out
 }
 
-pub(super) fn looks_like_equation(text:&str)->bool {
-    let len=text.chars().count();
-    (3..=120).contains(&len) && text.contains(['=', '≈','∑','∫','≠','≤','≥'])
-        && !text.contains(['\n',':','。','?','&']) && !text.contains("==")
-        && text.split_whitespace().all(|part|part.chars().filter(|c|c.is_alphabetic()).count()<12)
+pub(super) fn looks_like_equation(text: &str) -> bool {
+    let len = text.chars().count();
+    (3..=120).contains(&len)
+        && text.contains(['=', '≈', '∑', '∫', '≠', '≤', '≥'])
+        && !text.contains(['\n', ':', '。', '?', '&'])
+        && !text.contains("==")
+        && text
+            .split_whitespace()
+            .all(|part| part.chars().filter(|c| c.is_alphabetic()).count() < 12)
 }
 
-pub(super) fn formula(raw:&str)->String {
-    let s=raw.trim();
-    for (left,right) in [("\\[","\\]"),("\\(","\\)"),("$$","$$"),("$","$")] {
-        if let Some(mid)=s.strip_prefix(left).and_then(|s|s.strip_suffix(right)) {return mid.trim().to_string();}
+pub(super) fn needs_spacing(lines:&[Line],kind:&str)->bool {
+    lines.iter().any(|span|{
+        let letters=span.text.chars().filter(|c| ('가'..='힣').contains(c)).count();
+        !span.text.contains(char::is_whitespace) && (letters>=6 ||
+            (letters>0 && kind.ends_with("_title") && letters>=2))
+    })
+}
+
+pub(super) fn restore_spacing(lines:&mut [Line],direct:&str) {
+    let mut wanted=direct.chars().filter(|c|!c.is_whitespace());
+    let observed=lines.iter().flat_map(|line|line.text.chars()).filter(|c|!c.is_whitespace());
+    if !observed.eq(&mut wanted) {return;}
+    let mut input=direct.chars();
+    for line in lines {
+        let mut text=String::new();
+        for _ in line.text.chars().filter(|c|!c.is_whitespace()) {
+            let mut spaced=false;
+            for ch in input.by_ref() {
+                if ch.is_whitespace(){spaced=true;continue;}
+                if spaced && !text.is_empty() {text.push(' ');}
+                text.push(ch);
+                break;
+            }
+        }
+        if text.split_whitespace().count()>line.text.split_whitespace().count() {
+            line.text=text;
+        }
+    }
+}
+
+pub(super) fn formula(raw: &str) -> String {
+    let s = raw.trim();
+    for (left, right) in [("\\[", "\\]"), ("\\(", "\\)"), ("$$", "$$"), ("$", "$")] {
+        if let Some(mid) = s.strip_prefix(left).and_then(|s| s.strip_suffix(right)) {
+            return mid.trim().to_string();
+        }
     }
     s.to_string()
 }
 
 pub(super) struct Grid {
-    pub text:String,
-    pub markdown:String,
-    pub lines:Vec<Line>,
+    pub text: String,
+    pub markdown: String,
+    pub lines: Vec<Line>,
+    pub table: Option<crate::Table>,
 }
 
 struct Cell<'a> {
-    tag:&'a str,
-    value:&'a str,
+    tag: &'a str,
+    value: &'a str,
 }
 
-fn escape_html(text:&str) -> String {
-    text.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;")
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
-fn escape_md(text:&str) -> String {
-    escape_html(text).replace('|',"\\|").replace('\n',"<br>")
+fn escape_md(text: &str) -> String {
+    escape_html(text).replace('|', "\\|").replace('\n', "<br>")
 }
 
 /// Convert OTSL to GFM for ordinary tables and safe HTML for spanning cells.
 /// Plain pipe-separated chart output is handled by the same formatter.
-pub(super) fn grid(raw:&str, bounds:Quad, table:bool)->Option<Grid> {
-    static CELL_TAG:LazyLock<Regex>=LazyLock::new(||Regex::new(r"<[felux]cel>").unwrap());
-    let mut rows=Vec::<Vec<Cell>>::new();
+pub(super) fn grid(raw: &str, bounds: Quad, table: bool) -> Option<Grid> {
+    static CELL_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[felux]cel>").unwrap());
+    let mut rows = Vec::<Vec<Cell>>::new();
     if raw.contains("<fcel>") || raw.contains("<ecel>") {
         for row in raw.split("<nl>") {
-            let mut cells=Vec::new();
-            let mut tags=CELL_TAG.find_iter(row).peekable();
-            while let Some(tag)=tags.next() {
-                let end=tags.peek().map_or(row.len(),|next|next.start());
-                cells.push(Cell {tag:tag.as_str(),value:row[tag.end()..end].trim()});
+            let mut cells = Vec::new();
+            let mut tags = CELL_TAG.find_iter(row).peekable();
+            while let Some(tag) = tags.next() {
+                let end = tags.peek().map_or(row.len(), |next| next.start());
+                cells.push(Cell {
+                    tag: tag.as_str(),
+                    value: row[tag.end()..end].trim(),
+                });
             }
-            if !cells.is_empty() {rows.push(cells);}
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
         }
     } else {
-        for row in raw.lines().filter(|r|!r.trim().is_empty()) {
-            if !row.contains('|') {return None;}
-            let cells=row.trim().trim_matches('|').split('|').map(|s|Cell {tag:"<fcel>",value:s.trim()}).collect::<Vec<_>>();
-            if cells.iter().all(|c|c.value.trim_matches(['-',':',' ']).is_empty()) {continue;}
+        for row in raw.lines().filter(|r| !r.trim().is_empty()) {
+            if !row.contains('|') {
+                return None;
+            }
+            let cells = row
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|s| Cell {
+                    tag: "<fcel>",
+                    value: s.trim(),
+                })
+                .collect::<Vec<_>>();
+            if cells
+                .iter()
+                .all(|c| c.value.trim_matches(['-', ':', ' ']).is_empty())
+            {
+                continue;
+            }
             rows.push(cells);
         }
     }
-    let width=rows.iter().map(Vec::len).max()?;
-    let height=rows.len();
-    if width==0 || width*height>65536 {return None;}
-    let merged=rows.iter().flatten().any(|c|matches!(c.tag,"<lcel>"|"<ucel>"|"<xcel>"));
-    let mut markup=String::new();
-    let mut values=Vec::new();
-    let mut lines=Vec::new();
-    if merged {markup.push_str("<table>\n");}
-    for (r,row) in rows.iter().enumerate() {
-        if merged {markup.push_str("<tr>");} else {markup.push('|');}
-        values.push(row.iter().map(|c|c.value).collect::<Vec<_>>().join("\t"));
-        for (col,cell) in row.iter().enumerate() {
-            if !matches!(cell.tag,"<fcel>"|"<ecel>") { continue; }
-            let colspan=1+row[col+1..].iter().take_while(|c|matches!(c.tag,"<lcel>"|"<xcel>")).count();
-            let rowspan=1+rows[r+1..].iter().take_while(|row|row.get(col).is_some_and(|c|matches!(c.tag,"<ucel>"|"<xcel>"))).count();
-            if merged {
-                let mut attrs=String::new();
-                if colspan>1 {attrs.push_str(&format!(" colspan=\"{colspan}\""));}
-                if rowspan>1 {attrs.push_str(&format!(" rowspan=\"{rowspan}\""));}
-                markup.push_str(&format!("<td{attrs}>{}</td>",escape_html(cell.value)));
-            } else {
-                markup.push_str(&format!(" {} |",escape_md(cell.value)));
+    let width = rows.iter().map(Vec::len).max()?;
+    let height = rows.len();
+    if width == 0 || width * height > 65536 {
+        return None;
+    }
+    let merged = rows
+        .iter()
+        .flatten()
+        .any(|c| matches!(c.tag, "<lcel>" | "<ucel>" | "<xcel>"));
+    let mut markup = String::new();
+    let mut values = Vec::new();
+    let mut lines = Vec::new();
+    let mut cells = Vec::new();
+    if merged {
+        markup.push_str("<table>\n");
+    }
+    for (r, row) in rows.iter().enumerate() {
+        if merged {
+            markup.push_str("<tr>");
+        } else {
+            markup.push('|');
+        }
+        values.push(row.iter().map(|c| c.value).collect::<Vec<_>>().join("\t"));
+        for (col, cell) in row.iter().enumerate() {
+            if !matches!(cell.tag, "<fcel>" | "<ecel>") {
+                continue;
             }
+            let colspan = 1 + row[col + 1..]
+                .iter()
+                .take_while(|c| matches!(c.tag, "<lcel>" | "<xcel>"))
+                .count();
+            let rowspan = 1 + rows[r + 1..]
+                .iter()
+                .take_while(|row| {
+                    row.get(col)
+                        .is_some_and(|c| matches!(c.tag, "<ucel>" | "<xcel>"))
+                })
+                .count();
+            if merged {
+                let mut attrs = String::new();
+                if colspan > 1 {
+                    attrs.push_str(&format!(" colspan=\"{colspan}\""));
+                }
+                if rowspan > 1 {
+                    attrs.push_str(&format!(" rowspan=\"{rowspan}\""));
+                }
+                markup.push_str(&format!("<td{attrs}>{}</td>", escape_html(cell.value)));
+            } else {
+                markup.push_str(&format!(" {} |", escape_md(cell.value)));
+            }
+            let first_line = lines.len();
             if !cell.value.is_empty() && table {
-                let fw=width as f32;
-                let fh=height as f32;
-                let area=bounds.map(Quad::rect((col as f32+0.06)/fw,(r as f32+0.15)/fh,
-                    (colspan as f32-0.12)/fw,(rowspan as f32-0.3)/fh));
-                lines.extend(estimate_lines(cell.value,area));
+                let fw = width as f32;
+                let fh = height as f32;
+                let area = bounds.map(Quad::rect(
+                    (col as f32 + 0.06) / fw,
+                    (r as f32 + 0.15) / fh,
+                    (colspan as f32 - 0.12) / fw,
+                    (rowspan as f32 - 0.3) / fh,
+                ));
+                lines.extend(estimate_lines(cell.value, area));
+            }
+            if table {
+                cells.push(crate::Cell {
+                    row: r,
+                    column: col,
+                    rowspan,
+                    colspan,
+                    first_line,
+                    line_count: lines.len() - first_line,
+                });
             }
         }
-        if merged {markup.push_str("</tr>\n");} else {
-            markup.push_str(&"  |".repeat(width-row.len()));
+        if merged {
+            markup.push_str("</tr>\n");
+        } else {
+            markup.push_str(&"  |".repeat(width - row.len()));
             markup.push('\n');
-            if r==0 {markup.push_str(&format!("|{}\n"," --- |".repeat(width)));}
+            if r == 0 {
+                markup.push_str(&format!("|{}\n", " --- |".repeat(width)));
+            }
         }
     }
-    if merged {markup.push_str("</table>");}
-    Some(Grid {text:values.join("\n"),markdown:markup.trim_end().to_string(),lines})
+    if merged {
+        markup.push_str("</table>");
+    }
+    let divisions = |n: usize| (0..=n).map(|i| i as f32 / n as f32).collect();
+    let table = table.then(|| crate::Table {
+        columns: divisions(width),
+        rows: divisions(height),
+        cells,
+    });
+    Some(Grid {
+        text: values.join("\n"),
+        markdown: markup.trim_end().to_string(),
+        lines,
+        table,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const BOUNDS:Quad=Quad([[10.,10.],[210.,10.],[210.,110.],[10.,110.]]);
+    const BOUNDS: Quad = Quad([[10., 10.], [210., 10.], [210., 110.], [10., 110.]]);
+    #[test]
+    fn restore_spaces_only_if_characters_match() {
+        let mut lines=estimate_lines("1.매출현황\n서울과부산",BOUNDS);
+        restore_spacing(&mut lines,"1. 매출 현황 서울과 부산");
+        assert_eq!(lines[0].text,"1. 매출 현황");
+        assert_eq!(lines[1].text,"서울과 부산");
+        restore_spacing(&mut lines,"1. 매출 현 황 서울과 경기도");
+        assert_eq!(lines[1].text,"서울과 부산");
+    }
     #[test]
     fn transforms_locations_and_handles_delimiters() {
-        let s="<|TEXT_START|>서울 東京<|TEXT_END|><|LOC_BEGIN|><|LOC_0|><|LOC_0|><|LOC_500|><|LOC_0|><|LOC_500|><|LOC_1000|><|LOC_0|><|LOC_1000|><|LOC_END|>";
-        let out=spots(s,BOUNDS);
-        assert_eq!(out[0].text,"서울 東京");
-        assert_eq!(out[0].quad.bounds(),[10.,10.,110.,110.]);
-        assert!(spots("bad<|LOC_42|>",BOUNDS).is_empty());
+        let s = "<|TEXT_START|>서울 東京<|TEXT_END|><|LOC_BEGIN|><|LOC_0|><|LOC_0|><|LOC_500|><|LOC_0|><|LOC_500|><|LOC_1000|><|LOC_0|><|LOC_1000|><|LOC_END|>";
+        let out = spots(s, BOUNDS);
+        assert_eq!(out[0].text, "서울 東京");
+        assert_eq!(out[0].quad.bounds(), [10., 10., 110., 110.]);
+        assert!(spots("bad<|LOC_42|>", BOUNDS).is_empty());
     }
 
     #[test]
     fn merged_cells_and_untrusted_markup() {
-        let g=grid("<fcel><script><lcel><nl><fcel>남<ecel><nl>",BOUNDS,true).unwrap();
+        let g = grid("<fcel><script><lcel><nl><fcel>남<ecel><nl>", BOUNDS, true).unwrap();
         assert!(g.markdown.contains("colspan=\"2\">&lt;script&gt;"));
-        assert_eq!(g.lines.len(),2);
-        let g=grid("<fcel>x<ucel><nl><ucel><ecel>",BOUNDS,true).unwrap();
+        assert_eq!(g.lines.len(), 2);
+        let g = grid("<fcel>x<ucel><nl><ucel><ecel>", BOUNDS, true).unwrap();
         assert!(g.markdown.contains("rowspan=\"2\""));
     }
     #[test]
     fn pipes_are_escaped_and_chart_headers_added() {
-        assert_eq!(grid("<fcel>A|B<fcel>수량<nl>",BOUNDS,true).unwrap().markdown,"| A\\|B | 수량 |\n| --- | --- |");
-        assert_eq!(grid("Quarter | Sales\nQ1 | 40",BOUNDS,false).unwrap().markdown,"| Quarter | Sales |\n| --- | --- |\n| Q1 | 40 |");
+        assert_eq!(
+            grid("<fcel>A|B<fcel>수량<nl>", BOUNDS, true)
+                .unwrap()
+                .markdown,
+            "| A\\|B | 수량 |\n| --- | --- |"
+        );
+        assert_eq!(
+            grid("Quarter | Sales\nQ1 | 40", BOUNDS, false)
+                .unwrap()
+                .markdown,
+            "| Quarter | Sales |\n| --- | --- |\n| Q1 | 40 |"
+        );
     }
 }

@@ -1,11 +1,16 @@
 //! Narrow binding to the Win64 b13171 C ABI. The archive *and* individual
 //! binaries are hash-pinned in assets.json. Do not use other llama.cpp builds
 //! with these by-value parameter structs (llama.h, mtmd.h, mtmd-helper.h).
-use crate::message;
 use crate::locale::tr;
+use crate::message;
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
-use std::{ffi::{c_char, c_void}, path::Path, ptr, sync::OnceLock};
+use std::{
+    ffi::{c_char, c_void},
+    path::Path,
+    ptr,
+    sync::OnceLock,
+};
 pub type Ptr = *mut c_void;
 type Str = *const c_char;
 type Log = unsafe extern "C" fn(i32, Str, Ptr);
@@ -42,7 +47,7 @@ pub struct ContextParams {
     pooling: i32,
     attention: i32,
     flash_attention: i32,
-    rope_and_yarn: [f32;6],
+    rope_and_yarn: [f32; 6],
     yarn_orig_ctx: u32,
     cb_eval: Ptr,
     cb_eval_data: Ptr,
@@ -91,10 +96,10 @@ pub struct InputText {
 }
 
 const _: () = {
-    assert!(size_of::<ModelParams>()==80);
-    assert!(size_of::<ContextParams>()==176);
-    assert!(size_of::<VisionParams>()==96);
-    assert!(size_of::<InputText>()==24);
+    assert!(size_of::<ModelParams>() == 80);
+    assert!(size_of::<ContextParams>() == 176);
+    assert!(size_of::<VisionParams>() == 96);
+    assert!(size_of::<InputText>() == 24);
 };
 
 // Keep libraries alive for the lifetime of the process. ggml owns a global
@@ -104,7 +109,7 @@ macro_rules! bindings {
         pub struct Api {
             $($(pub $f: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*)*
             _libraries: Vec<Library>,
-            gpu_loaded: OnceLock<bool>,
+            gpu_loaded: OnceLock<Result<Library, String>>,
         }
 
         impl Api {
@@ -113,7 +118,7 @@ macro_rules! bindings {
                 $(let $lib = load(&dir.join($file))?;)*
                 // SAFETY: signatures and by-value layouts above match the pinned
                 // b13171 headers, and each symbol's library is retained in Api.
-                let api = unsafe { Self {
+                let mut api = unsafe { Self {
                     $($($f: *$lib.get(concat!(stringify!($f),"\0").as_bytes()).context(stringify!($f))?,)*)*
                     _libraries: vec![omp,$($lib),*],
                     gpu_loaded: OnceLock::new(),
@@ -130,7 +135,7 @@ bindings! {
         ggml_backend_dev_description(Ptr) -> Str;
     }
     ggml: "ggml.dll" => {
-        ggml_backend_load(Str) -> Ptr;
+        ggml_backend_register(Ptr);
         ggml_backend_dev_by_type(i32) -> Ptr;
     }
     llama: "llama.dll" => {
@@ -175,61 +180,107 @@ bindings! {
 }
 
 fn load(file: &Path) -> Result<Library> {
-    use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use libloading::os::windows::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary,
+    };
     // SAFETY: only the absolute paths to verified DLLs are passed here. Search
     // for dependencies beside that DLL and in System32, never the working dir.
-    let dll=unsafe { WinLibrary::load_with_flags(file, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .with_context(|| message!("{} 로드 실패 · Visual C++ 2015–2022 x64 런타임을 확인하세요", "Failed to load {} · Check the x64 Visual C++ runtime",file.display()))?;
+    let dll = unsafe {
+        WinLibrary::load_with_flags(
+            file,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .with_context(|| {
+        message!(
+            "{} 로드 실패 · Visual C++ 2015–2022 x64 런타임을 확인하세요",
+            "Failed to load {} · Check the x64 Visual C++ runtime",
+            file.display()
+        )
+    })?;
     Ok(dll.into())
 }
 
 pub fn c_path(file: &Path) -> Result<std::ffi::CString> {
-    Ok(std::ffi::CString::new(file.to_str().context(tr("모델 경로가 UTF-8이 아닙니다", "The model path is not valid UTF-8"))?)?)
+    Ok(std::ffi::CString::new(file.to_str().context(tr(
+        "모델 경로가 UTF-8이 아닙니다",
+        "The model path is not valid UTF-8",
+    ))?)?)
 }
 
-unsafe extern "C" fn silent(_:i32, _:Str, _:Ptr) {}
+unsafe extern "C" fn silent(_: i32, _: Str, _: Ptr) {}
 
 impl Api {
-    pub fn global(dir:&Path) -> Result<&'static Api> {
-        static RUNTIME: OnceLock<Result<Api,String>> = OnceLock::new();
-        RUNTIME.get_or_init(|| Self::open(dir).map_err(|e|format!("{e:#}"))).as_ref()
-            .map_err(|e|anyhow::anyhow!("{e}"))
+    pub fn global(dir: &Path) -> Result<&'static Api> {
+        static RUNTIME: OnceLock<Api> = OnceLock::new();
+        static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INIT.lock().map_err(|_| anyhow::anyhow!("Runtime initialization failed"))?;
+        if let Some(api) = RUNTIME.get() {return Ok(api);}
+        let api = Self::open(dir)?;
+        Ok(RUNTIME.get_or_init(||api))
     }
 
-    fn init_cpu(&self, dir:&Path) -> Result<()> {
-        let cpu = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c")
-            && is_x86_feature_detected!("fma") && is_x86_feature_detected!("bmi2") {
+    fn register(&self, path:&Path)->Result<Library> {
+        // b13171's ggml_backend_load constructs an ANSI std::filesystem::path.
+        // Load by UTF-16 with the same restricted DLL search used for the core,
+        // then register the backend from the same hash-pinned distribution.
+        let dll=load(path)?;
+        // SAFETY: both entry points are the b13171 backend ABI. The caller
+        // keeps the module alive as long as ggml's process-wide registry.
+        unsafe {
+            if let Ok(score)=dll.get::<unsafe extern "C" fn()->i32>(b"ggml_backend_score\0") {
+                ensure!(score()>0,"Unsupported CPU backend");
+            }
+            let entry=dll.get::<unsafe extern "C" fn()->Ptr>(b"ggml_backend_init\0")?;
+            let reg=entry();
+            ensure!(!reg.is_null(),"Backend initialization failed");
+            (self.ggml_backend_register)(reg);
+        }
+        Ok(dll)
+    }
+
+    fn init_cpu(&mut self, dir: &Path) -> Result<()> {
+        let cpu = if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("f16c")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("bmi2")
+        {
             "ggml-cpu-haswell.dll"
-        } else if is_x86_feature_detected!("sse4.2") { "ggml-cpu-sse42.dll" } else { "ggml-cpu-x64.dll" };
-        let path=c_path(&dir.join(cpu))?;
-        // SAFETY: initialization happens once, before creating a model. ggml
-        // retains its own handle to the CPU backend.
+        } else if is_x86_feature_detected!("sse4.2") {
+            "ggml-cpu-sse42.dll"
+        } else {
+            "ggml-cpu-x64.dll"
+        };
+        // SAFETY: callbacks and loaded modules all have process lifetime.
         unsafe {
             if std::env::var_os("OCR_RS_TRACE").is_none() {
                 (self.llama_log_set)(silent, ptr::null_mut());
                 (self.mtmd_helper_log_set)(silent, ptr::null_mut());
             }
-            ensure!(!(self.ggml_backend_load)(path.as_ptr()).is_null(),tr("CPU 백엔드를 로드할 수 없습니다", "Cannot load the CPU backend"));
+            let backend=self.register(&dir.join(cpu)).or_else(|_|self.register(&dir.join("ggml-cpu-x64.dll")))
+                .context(tr("CPU 백엔드를 로드할 수 없습니다","Cannot load the CPU backend"))?;
+            self._libraries.push(backend);
             (self.llama_backend_init)();
         }
         Ok(())
     }
 
-    pub fn gpu(&self,dir:&Path) -> Result<Ptr> {
-        let path=c_path(&dir.join("ggml-vulkan.dll"))?;
-        // SAFETY: registering the pinned backend only once; device handles are
-        // borrowed from ggml's registry, which is never unloaded.
+    pub fn gpu(&self, dir: &Path) -> Result<Ptr> {
+        self.gpu_loaded.get_or_init(||self.register(&dir.join("ggml-vulkan.dll"))
+            .map_err(|e|format!("{e:#}"))).as_ref().map_err(|e|anyhow::anyhow!("{e}"))?
+            ;
+        // SAFETY: The initialized GPU library stays in the global OnceLock.
         unsafe {
-            let loaded=self.gpu_loaded.get_or_init(|| {
-                let Ok(_preloaded) = load(&dir.join("ggml-vulkan.dll")) else {return false;};
-                !(self.ggml_backend_load)(path.as_ptr()).is_null()
-            });
-            ensure!(*loaded,tr("Vulkan을 초기화할 수 없습니다. GPU 드라이버를 확인하세요", "Cannot initialize Vulkan. Check the GPU driver."));
-            for kind in [1,2] {
-                let device=(self.ggml_backend_dev_by_type)(kind);
-                if !device.is_null() {return Ok(device);}
+            for kind in [1, 2] {
+                let device = (self.ggml_backend_dev_by_type)(kind);
+                if !device.is_null() {
+                    return Ok(device);
+                }
             }
         }
-        anyhow::bail!(tr("사용 가능한 Vulkan GPU가 없습니다", "No Vulkan GPU available"))
+        anyhow::bail!(tr(
+            "사용 가능한 Vulkan GPU가 없습니다",
+            "No Vulkan GPU available"
+        ))
     }
 }
