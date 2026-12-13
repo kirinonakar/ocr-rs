@@ -200,8 +200,9 @@ impl Engine {
         }
         // Locations from padded crops may extend just beyond the original.
         for block in &mut page.blocks {
+            let aligned = super::geometry::align_rows(image, block);
             for line in &mut block.lines {
-                if block.kind != "vertical_text" && !line.estimated {
+                if !aligned && block.kind != "vertical_text" && !line.estimated {
                     super::geometry::align_y(image, line);
                 }
                 line.quad = line.quad.clamp(width as f32, height as f32);
@@ -304,7 +305,17 @@ impl Engine {
                     &generate(&mut self.recognizer, Mode::Spotting, warnings)?,
                     bounds,
                 );
-                if table && !lines.is_empty() {
+                if let Some(grid) = &mut structure
+                    && grid.cells.len() == 1
+                    && super::geometry::same_paragraph(&text, &labels)
+                {
+                    // A framed passage may be classified as a single cell.
+                    // Retain its frame and the individual spotted rows.
+                    grid.cells[0].line_count = labels.len();
+                    lines = labels;
+                    text = structure::join_spots(&lines);
+                    markdown = text.clone();
+                } else if table && !lines.is_empty() {
                     let mut available = labels;
                     for line in &mut lines {
                         let center = line.quad.point(0.5, 0.5);

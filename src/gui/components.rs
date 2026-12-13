@@ -2,6 +2,16 @@ use super::preferences::Palette;
 use super::state::{Action, Workspace};
 use gpui::{Context, Div, ElementId, FontWeight, Stateful, Svg, div, prelude::*, px, rgb, svg};
 
+pub fn document_font() -> gpui::Font {
+    // Prefer monochrome enclosed letters over color emoji fallback.
+    static SYMBOLS: std::sync::LazyLock<gpui::FontFallbacks> = std::sync::LazyLock::new(|| {
+        gpui::FontFallbacks::from_fonts(vec!["Segoe UI Symbol".into(), "Cambria Math".into()])
+    });
+    let mut face = gpui::font("Malgun Gothic");
+    face.fallbacks = Some(SYMBOLS.clone());
+    face
+}
+
 pub fn row() -> Div {
     div().flex().flex_row().items_center()
 }

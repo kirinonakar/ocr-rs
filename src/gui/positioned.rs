@@ -7,8 +7,8 @@ use super::{
     state::{Action, Workspace},
 };
 use gpui::{
-    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, canvas, div, font,
-    point, prelude::*, px, rgb, rgba,
+    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, canvas, div, point,
+    prelude::*, px, rgb, rgba,
 };
 use ocr_rs::{Line, Quad};
 
@@ -33,7 +33,7 @@ impl Span {
         if width < 0.5 || height < 0.5 || self.text.is_empty() {
             return;
         }
-        let mut face = font("Malgun Gothic");
+        let mut face = document_font();
         if self.bold {
             face.weight = FontWeight::BOLD;
         }
@@ -237,6 +237,9 @@ impl Workspace {
                         .skip(cell.first_line)
                         .take(cell.line_count)
                     {
+                        if line.quad.bounds()[1] < bounds.bounds()[1] {
+                            paper = paper.child(rect(line.quad, sx, sy).bg(rgb(0xffffff)));
+                        }
                         if !math_line(&mut paper, line, false, sx, sy) {
                             spans_for(line, cell.row == 0, &mut spans);
                         }

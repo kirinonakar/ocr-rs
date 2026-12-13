@@ -155,3 +155,249 @@ pub(super) fn clear_edge(im: &mut RgbImage) {
         }
     }
 }
+
+// Compare character pairs so a few different punctuation marks or a
+// short caption don't discard an otherwise complete set of spotted rows.
+pub(super) fn same_paragraph(text: &str, labels: &[Line]) -> bool {
+    use std::collections::HashSet;
+    if labels.len() < 2 {
+        return false;
+    }
+    let letters = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<Vec<_>>()
+    };
+    let body = letters(text);
+    let found = labels
+        .iter()
+        .flat_map(|l| letters(&l.text))
+        .collect::<Vec<_>>();
+    if body.len() < 10 || found.len().abs_diff(body.len()) > body.len() / 4 {
+        return false;
+    }
+    let pairs = found.windows(2).collect::<HashSet<_>>();
+    body.windows(2).filter(|p| pairs.contains(p)).count() * 4 >= body.len() * 3
+}
+
+// Match the complete paragraph in reading order. Independent nearest-row
+// matching can jump to the previous row as spotting errors accumulate.
+pub(super) fn align_rows(im: &RgbImage, block: &mut crate::Block) -> bool {
+    let n = block.lines.len();
+    let single = n == 1 && block.lines[0].estimated && block.lines[0].text.chars().count() >= 12;
+    if !(matches!(
+        block.kind.as_str(),
+        "text"
+            | "vision_footnote"
+            | "footnote"
+            | "abstract"
+            | "reference_content"
+            | "paragraph_title"
+    ) || block.table.as_ref().is_some_and(|t| t.cells.len() == 1))
+        || (n < 2 && !single)
+    {
+        return false;
+    }
+    let q = block.quad;
+    let (w, h) = q.dimensions();
+    if w < 40. || h < 16. || (q.0[0][1] - q.0[1][1]).abs() > 3. || q.0[1][0] <= q.0[0][0] {
+        return false;
+    }
+    let [l, t, r, b] = q.clamp(im.width() as f32, im.height() as f32).bounds();
+    let (x0, x1) = (l as u32, r.ceil() as u32);
+    let mut rows: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let gap = (h / n as f32 * 0.06).clamp(1., 4.) as u32;
+    for y in t as u32..b.ceil() as u32 {
+        let mut left = x1;
+        let mut right = x0;
+        let mut count = 0;
+        for x in x0..x1 {
+            if ink(im, x, y) {
+                left = left.min(x);
+                right = x + 1;
+                count += 1;
+            }
+        }
+        if count < 4 || count as f32 > w * 0.65 {
+            continue;
+        }
+        if let Some(last) = rows.last_mut()
+            && y - last.3 <= gap
+        {
+            last.0 = last.0.min(left);
+            last.1 = last.1.max(right);
+            last.3 = y + 1;
+        } else {
+            rows.push((left, right, y, y + 1));
+        }
+    }
+    rows.retain(|&(_, _, a, b)| b - a >= 4);
+    if rows.len() < 2 || (!single && rows.len() != n) {
+        return false;
+    }
+    let mut heights = rows.iter().map(|r| r.3 - r.2).collect::<Vec<_>>();
+    heights.sort_unstable();
+    let typical = heights[heights.len() / 2] as f32;
+    // A short caption may straddle the upper rule of a framed passage.
+    if block.table.is_some()
+        && let Some((left, right, top, _)) = rows.first_mut()
+    {
+        let limit = top.saturating_sub(typical as u32);
+        while *top > limit && (*left..*right).any(|x| ink(im, x, *top - 1)) {
+            *top -= 1;
+        }
+    }
+    if rows.iter().any(|&(l, r, a, b)| {
+        let height = (b - a) as f32;
+        height < typical * 0.50 || height > typical * 1.65 || ((r - l) as f32) < height
+    }) {
+        return false;
+    }
+    if single {
+        if block.table.is_some() || block.text.contains(['\\', '$']) {
+            return false;
+        }
+        let Some(lines) = split_rows(&block.text, &rows) else {
+            return false;
+        };
+        block.lines = lines;
+        super::refine::update_text(block);
+        return true;
+    }
+    if block
+        .lines
+        .windows(2)
+        .any(|p| p[1].quad.point(0.5, 0.5)[1] - p[0].quad.point(0.5, 0.5)[1] < typical * 0.5)
+    {
+        return false;
+    }
+    for (line, (l, right, a, b)) in block.lines.iter_mut().zip(rows) {
+        let [x, _, r, _] = line.quad.bounds();
+        let (x, r) =
+            if (x - l as f32).abs() < typical * 2. && (r - right as f32).abs() < typical * 2. {
+                (l as f32 - 1., right as f32 + 1.)
+            } else {
+                (x, r)
+            };
+        line.quad = Quad::rect(x, a as f32 - 1., r - x, (b - a + 2) as f32);
+    }
+    true
+}
+
+fn split_rows(text: &str, rows: &[(u32, u32, u32, u32)]) -> Option<Vec<Line>> {
+    use unicode_width::UnicodeWidthChar;
+    let mut rest = text.trim();
+    let mut width = rows.iter().map(|r| r.1 - r.0).sum::<u32>() as f32;
+    let mut lines = vec![];
+    for &(l, r, a, b) in rows {
+        let fraction = (r - l) as f32 / width;
+        let total = unicode_width::UnicodeWidthStr::width(rest) as f32;
+        // A short final line is not justified. Estimate it from glyph
+        // height rather than the stretched spacing on the preceding line.
+        let target = if lines.len() + 2 == rows.len()
+            && let Some(&(x, end, top, bottom)) = rows.last()
+            && end - x < (bottom - top) * 6
+            && rest
+                .chars()
+                .any(|c| matches!(c,'가'..='힣'|'一'..='龥'|'ぁ'..='ヿ'))
+        {
+            total - 2.1 * (end - x) as f32 / (bottom - top) as f32
+        } else {
+            total * fraction
+        };
+        let mut units = 0;
+        let end = if lines.len() + 1 == rows.len() {
+            rest.len()
+        } else {
+            rest.char_indices()
+                .skip(1)
+                .min_by_key(|&(i, c)| {
+                    let prev = rest[..i].chars().next_back().unwrap();
+                    units += prev.width().unwrap_or(1);
+                    (((units as f32 - target).abs()
+                        + if c.is_whitespace() || prev.is_whitespace() {
+                            0.
+                        } else {
+                            1.5
+                        })
+                        * 100.) as u32
+                })?
+                .0
+        };
+        let part = rest[..end].trim();
+        if part.is_empty() {
+            return None;
+        }
+        lines.push(Line {
+            text: part.to_owned(),
+            quad: Quad::rect(l as f32, a as f32 - 1., (r - l) as f32, (b - a + 2) as f32),
+            estimated: true,
+        });
+        rest = rest[end..].trim_start();
+        width -= (r - l) as f32;
+    }
+    Some(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Block;
+
+    fn paragraph(count: u32) -> (RgbImage, Block) {
+        let mut image = RgbImage::from_pixel(140, count * 20, image::Rgb([255; 3]));
+        let mut lines = vec![];
+        for i in 0..count {
+            for y in i * 20 + 4..i * 20 + 16 {
+                for x in (10..130).step_by(3) {
+                    image.put_pixel(x, y, image::Rgb([0; 3]));
+                }
+            }
+            lines.push(Line {
+                text: format!("한글 문단 {i}"),
+                quad: Quad::rect(10., (i * 19 + 4) as f32, 120., 12.),
+                estimated: false,
+            });
+        }
+        let block = Block {
+            kind: "text".into(),
+            quad: Quad::rect(0., 0., 140., (count * 20) as f32),
+            text: String::new(),
+            markdown: String::new(),
+            layout_score: None,
+            table: None,
+            bars: vec![],
+            lines,
+        };
+        (image, block)
+    }
+
+    #[test]
+    fn aligns_accumulated_drift_without_stealing_adjacent_rows() {
+        let (image, mut block) = paragraph(26);
+        assert!(align_rows(&image, &mut block));
+        for (i, line) in block.lines.iter().enumerate() {
+            assert_eq!(line.quad.point(0.5, 0.5)[1], (i * 20 + 10) as f32);
+        }
+        block.lines.pop();
+        assert!(!align_rows(&image, &mut block));
+    }
+
+    #[test]
+    fn preserves_text_when_spotting_falls_back_to_a_paragraph() {
+        let (image, mut block) = paragraph(2);
+        block.text = "첫 번째 줄입니다 두 번째 줄입니다".into();
+        block.lines = super::super::structure::estimate_lines(&block.text, block.quad);
+        assert!(align_rows(&image, &mut block));
+        assert_eq!(block.lines.len(), 2);
+        assert_eq!(block.text, "첫 번째 줄입니다\n두 번째 줄입니다");
+        assert!(same_paragraph(
+            "첫 번째 줄입니다 두 번째 줄입니다",
+            &block.lines
+        ));
+        assert!(!same_paragraph(
+            "다른 내용이 들어 있는 표입니다",
+            &block.lines
+        ));
+    }
+}

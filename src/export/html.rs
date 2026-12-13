@@ -31,6 +31,7 @@ h1,h2{font-weight:700}header,footer,aside{color:#44546a}
 svg.line{position:absolute;display:block;overflow:visible;white-space:pre;user-select:text;fill:currentColor}
 text::selection{background:#2779f754}table{border-spacing:0;border-collapse:collapse;table-layout:fixed}
 th,td{position:relative;border:1px solid #566071;padding:0}th{font-weight:600}
+th>svg.line,td>svg.line{background:white}
 .equation{display:flex;align-items:center;justify-content:center;color:#101620}
 math{font-family:'Cambria Math','STIX Two Math',math}
 @media print{body,main,article{padding:0;margin:0;box-shadow:none;background:#fff}article+article{break-before:page}}

@@ -360,7 +360,7 @@ impl Render for Workspace {
             .overflow_hidden()
             .bg(rgb(pal.surface))
             .text_color(rgb(pal.ink))
-            .font_family("Malgun Gothic")
+            .font(document_font())
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(Workspace::move_pointer))

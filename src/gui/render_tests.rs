@@ -383,6 +383,13 @@ fn cancel_resume_and_vertical_layout() -> Result<()> {
     }
     render(&mut cx, handle, "exam-html")?;
     handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::Boxes(Boxes::Lines), w, cx);
+        s.zoom = 52;
+        s.preview_scroll.set_offset(point(px(-315.), px(-570.)));
+    })?;
+    render(&mut cx, handle, "exam-detail")?;
+    handle.update(&mut cx, |s, w, cx| s.act(Action::Fit, w, cx))?;
+    handle.update(&mut cx, |s, w, cx| {
         s.act(Action::View(Tab::Markdown), w, cx)
     })?;
     render(&mut cx, handle, "exam-md")?;
