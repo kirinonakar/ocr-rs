@@ -1,0 +1,10 @@
+/target/
+/tmp/
+/dist/
+/output/
+*.gguf
+*.onnx
+*.part
+*.pdb
+*.exe
+*.gguf

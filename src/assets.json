@@ -1,0 +1,114 @@
+[
+  {
+    "name": "PP-DocLayoutV4.onnx",
+    "size": 136864450,
+    "sha256": "88729081d05408c7435a0c8766dc62f03d655767cca220bae00742e7a0cdf49a",
+    "url": "https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx/resolve/70eac53301e3c064b848e7c9ec89b30a6f8d65ff/inference.onnx"
+  },
+  {
+    "name": "PaddleOCR-VL-1.8-GGUF.gguf",
+    "size": 935768736,
+    "sha256": "01583c92c074f87c87b6b79f40097848fdc79c752eb312dd77dfed4af61414ac",
+    "url": "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/resolve/160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2/PaddleOCR-VL-1.8-GGUF.gguf"
+  },
+  {
+    "name": "PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+    "size": 881770560,
+    "sha256": "7562bdda11508e21e988791409a01b2e65a7e7dd97d8ecd5baec475ec76ab567",
+    "url": "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/resolve/160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2/PaddleOCR-VL-1.8-GGUF-mmproj.gguf"
+  },
+  {
+    "name": "llama-b13171.zip",
+    "size": 39010051,
+    "sha256": "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd",
+    "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-vulkan-x64.zip",
+    "extract": [
+      {
+        "name": "ggml-vulkan.dll",
+        "size": 44141568,
+        "sha256": "8d253880afd92677c8c51629a5bfaf5f6bf6be96571d9a4f39738b43f97f067c",
+        "path": "ggml-vulkan.dll"
+      },
+      {
+        "name": "ggml-base.dll",
+        "size": 857600,
+        "sha256": "98b61e5f1fa447c1805d7599ab1ddcccd70251c82079d5c3f27f7fbef0a7cac9",
+        "path": "ggml-base.dll"
+      },
+      {
+        "name": "libomp.dll",
+        "size": 856064,
+        "sha256": "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40",
+        "path": "libomp.dll"
+      },
+      {
+        "name": "ggml-cpu-haswell.dll",
+        "size": 1528320,
+        "sha256": "e1be941ade1082d8b04b3aedc382348d9be19ce0d21f505c12596bc9d200670d",
+        "path": "ggml-cpu-haswell.dll"
+      },
+      {
+        "name": "LICENSE-LLVM-OpenMP",
+        "size": 19741,
+        "sha256": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4",
+        "path": "LICENSE-LLVM-OpenMP"
+      },
+      {
+        "name": "ggml-cpu-sse42.dll",
+        "size": 988160,
+        "sha256": "20529e3d659ec44e8edb0f577788e6f264d04a35a17b7bbafd0ecf8f583079f1",
+        "path": "ggml-cpu-sse42.dll"
+      },
+      {
+        "name": "mtmd.dll",
+        "size": 3096064,
+        "sha256": "6567296e0f8560075027600ba4c76231148f07d2bcc4d29941b0c12c099bde88",
+        "path": "mtmd.dll"
+      },
+      {
+        "name": "ggml-cpu-x64.dll",
+        "size": 979968,
+        "sha256": "fd4957f8306ae6fbf67282a1cad9ba0cd9a74630e7763f1296a85d8931e7bfa8",
+        "path": "ggml-cpu-x64.dll"
+      },
+      {
+        "name": "ggml.dll",
+        "size": 78848,
+        "sha256": "5287c4d70ff6b95af6fa4404657f4ecd703090b22d37edf84c3cb03860239a55",
+        "path": "ggml.dll"
+      },
+      {
+        "name": "llama.dll",
+        "size": 4367872,
+        "sha256": "487bdf111f932819f892907f4b66c0dac21a4bb8380374ed1f42b931cecd10c2",
+        "path": "llama.dll"
+      }
+    ]
+  },
+  {
+    "name": "ort-1.32.0.zip",
+    "size": 96945131,
+    "sha256": "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127",
+    "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip",
+    "extract": [
+      {
+        "name": "onnxruntime.dll",
+        "size": 20602168,
+        "sha256": "348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042",
+        "path": "onnxruntime-win-x64-1.32.0/lib/onnxruntime.dll"
+      },
+      {
+        "name": "LICENSE",
+        "size": 1094,
+        "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+        "path": "onnxruntime-win-x64-1.32.0/LICENSE"
+      },
+      {
+        "name": "ThirdPartyNotices.txt",
+        "size": 341120,
+        "sha256": "bf8073fd6a112ac2a656bb60799652127e881689e51d37ad20df446cd5188b2d",
+        "path": "onnxruntime-win-x64-1.32.0/ThirdPartyNotices.txt"
+      }
+    ]
+  }
+]
