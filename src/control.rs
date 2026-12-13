@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use anyhow::{Result, ensure};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -19,7 +20,7 @@ impl Control {
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
     pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
     pub fn check(&self) -> Result<()> {
-        ensure!(!self.cancelled(), "작업이 취소되었습니다");
+        ensure!(!self.cancelled(), tr("작업이 취소되었습니다", "Cancelled"));
         Ok(())
     }
 

@@ -1,0 +1,109 @@
+use ocr_rs::locale::tr;
+use super::preferences::Palette;
+use super::{components::*,preview::kind_style,state::*,view::HEAD};
+use gpui::{prelude::*,div,px,rgb,Context,Div,FontWeight};
+use ocr_rs::Block;
+
+fn result_body(pal:Palette,block:&Block)->Div {
+    let is_data=matches!(block.kind.as_str(),"table"|"chart") && block.text.contains('\t');
+    if is_data {
+        let rows=block.text.lines().map(|s|s.split('\t').collect::<Vec<_>>()).collect::<Vec<_>>();
+        let cols=rows.iter().map(Vec::len).max().unwrap_or(0);
+        if cols<=7 && rows.len()<=80 {
+            let mut grid=col().w_full().rounded(px(6.)).overflow_hidden().border_1().border_color(rgb(pal.divider));
+            for (i,cells) in rows.iter().enumerate() {
+                let mut line=div().flex().w_full().when(i==0,|d|d.bg(rgb(pal.pale)).font_weight(FontWeight::SEMIBOLD))
+                    .when(i>0,|d|d.border_t_1().border_color(rgb(pal.divider)));
+                for j in 0..cols {
+                    line=line.child(label(*cells.get(j).unwrap_or(&""),13.,pal.ink).flex_1().min_w(px(0.)).px(px(9.)).py(px(6.))
+                        .when(j>0,|v|v.border_l_1().border_color(rgb(pal.divider))));
+                }
+                grid=grid.child(line);
+            }
+            return grid;
+        }
+    }
+    match block.kind.as_str() {
+        "doc_title"|"paragraph_title"=>label(&block.text,17.,pal.ink).font_weight(FontWeight::BOLD).line_height(px(27.)),
+        "display_formula"|"inline_formula"=>label(&block.text,15.,pal.formula).font_family("Consolas").rounded(px(6.)).bg(rgb(pal.formula_bg)).p(px(12.)),
+        _=>label(&block.text,15.,pal.ink).line_height(px(25.)).whitespace_normal(),
+    }
+}
+
+impl Workspace {
+    fn result_rows(&self,cx:&mut Context<Self>)->impl IntoElement {
+        let pal=self.ui.theme.palette();
+        let Some(page)=self.page() else {return div().into_any_element();};
+        if self.raw {
+            return div().id("markdown").flex_1().min_h(px(0.)).overflow_scroll().track_scroll(&self.result_scroll).bg(rgb(pal.pale))
+                .child(label(page.markdown(),14.,pal.ink).font_family("Consolas").p(px(21.)).line_height(px(23.)).whitespace_normal()).into_any_element();
+        }
+        let mut body=col().id("results").flex_1().min_h(px(0.)).overflow_y_scroll().track_scroll(&self.result_scroll);
+        for (i,block) in page.blocks.iter().enumerate() {
+            let (name,symbol,color)=kind_style(pal,&block.kind);
+            let selected=Some(i)==self.selected_block;
+            let top=row().gap(px(7.)).mb(px(7.)).w_full()
+                .child(label(format!("{:02}",i+1),12.,pal.muted).font_family("Segoe UI").font_weight(FontWeight::SEMIBOLD))
+                .child(icon(symbol,14.,color))
+                .child(label(name,12.,color).font_weight(FontWeight::SEMIBOLD))
+                .child(spacer()).child(square(pal,"copy-block",Action::CopyBlock(i),Icon::Copy,true,cx).size(px(23.)));
+            body=body.child(press(("result",i),Action::SelectBlock(i,false),true,cx)
+                .flex_col().items_start().w_full().bg(rgb(if selected{pal.selected}else{pal.surface}))
+                .when(!selected,|d|d.hover(move |d|d.bg(rgb(pal.hover))))
+                .border_l(px(3.)).border_color(rgb(if selected{color}else{pal.surface}))
+                .child(col().w_full().px(px(20.)).pt(px(12.)).pb(px(17.)).border_b_1().border_color(rgb(pal.divider))
+                    .child(top).child(result_body(pal,block))));
+        }
+        if page.blocks.is_empty() {
+            body=body.child(label(tr("인식된 글자가 없습니다", "No text detected"),14.,pal.muted).p(px(24.)));
+        }
+        for warning in &page.warnings {
+            body=body.child(label(warning,13.,pal.warning).bg(rgb(pal.warning_bg)).p(px(12.)).flex_none());
+        }
+        body.into_any_element()
+    }
+
+    fn empty_results(&self,cx:&mut Context<Self>)->Div {
+        let pal=self.ui.theme.palette();
+        let base=col().flex_1().items_center().justify_center().gap(px(12.)).px(px(26.)).text_center();
+        if let Some(e)=self.current().and_then(|e|e.error.as_ref()) {
+            return base.child(icon(Icon::Alert,37.,pal.red)).child(title(pal,tr("인식할 수 없습니다", "Unable to recognize this document"))).child(label(e,14.,pal.muted));
+        }
+        if !self.ready {
+            return base.child(row().size(px(68.)).rounded(px(19.)).bg(rgb(pal.selected)).justify_center().child(icon(Icon::Download,32.,pal.accent)))
+                .child(label(tr("첫 인식을 위한 모델 설치", "Set up OCR"),18.,pal.ink).font_weight(FontWeight::BOLD))
+                .child(label(tr("PaddleOCR-VL 1.8과 PP-DocLayoutV4를 설치하면\n인터넷 연결 없이 문서를 인식할 수 있습니다.", "Download PaddleOCR-VL 1.8 and PP-DocLayoutV4\nto recognize documents offline."),14.,pal.muted).line_height(px(23.)))
+                .child(button(pal,Action::Install,Some(Icon::Download),tr("모델 다운로드  ·  2.1 GB", "Download models  ·  2.1 GB"),Style::Solid,self.busy.is_none(),cx).mt(px(10.)).h(px(39.)));
+        }
+        let busy=self.current().is_some_and(|e|e.running);
+        let waiting=self.entries.is_empty();
+        let art=col().w(px(77.)).h(px(85.)).rounded(px(10.)).p(px(14.)).border_1().border_color(rgb(pal.divider))
+            .gap(px(7.)).relative().mb(px(8.)).bg(rgb(pal.pale))
+            .children([29.,43.,40.,32.,42.].into_iter().enumerate().map(|(i,w)|div().w(px(w)).h(px(5.)).rounded(px(2.)).bg(rgb(if i==0{pal.art}else{pal.divider}))))
+            .child(row().absolute().bottom(px(-6.)).right(px(-12.)).size(px(36.)).rounded(px(11.)).justify_center().bg(rgb(pal.selected)).child(icon(Icon::Text,20.,pal.accent)));
+        base.child(art)
+            .child(label(if waiting {tr("인식 결과가 여기에 표시됩니다", "Your results will appear here")}else if busy {tr("문서를 인식하고 있습니다", "Recognizing document…")}else{tr("인식할 준비가 됐습니다", "Ready to recognize")},17.,pal.secondary).font_weight(FontWeight::SEMIBOLD))
+            .child(label(if waiting{tr("텍스트, 표, 수식, 그래프를 구분해\n읽는 순서대로 정리합니다.", "Text, tables, formulas and charts\nwill appear in reading order.")}else if busy{tr("페이지별로 인식이 끝나면 결과를 볼 수 있습니다.", "Each page will appear as soon as it is ready.")}else{tr("위에서 OCR을 실행하거나 Ctrl + Enter를 누르세요.", "Click Run OCR or press Ctrl + Enter.")},14.,pal.muted).line_height(px(23.)))
+    }
+
+    pub fn results_panel(&self,cx:&mut Context<Self>)->Div {
+        let pal=self.ui.theme.palette();
+        let can_save=self.current().is_some_and(|e|e.doc.is_some());
+        let has_page=self.page().is_some();
+        let bar=row().h(px(HEAD)).px(px(16.)).gap(px(6.)).flex_none().border_b_1().border_color(rgb(pal.divider))
+            .child(title(pal,tr("인식 결과", "Results")))
+            .when_some(self.page(),|d,p|d.child(label(format!("{}",p.blocks.len()),12.,pal.accent).px(px(6.)).rounded(px(5.)).bg(rgb(pal.selected))))
+            .child(spacer())
+            .child(row().rounded(px(7.)).bg(rgb(pal.backdrop)).p(px(3.))
+                .children([(false,tr("영역별", "Blocks")),(true,"MD")].map(|(raw,text)|{
+                    press(text,Action::Raw(raw),has_page,cx).h(px(24.)).px(px(9.)).rounded(px(5.))
+                        .when(self.raw==raw,|d|d.bg(rgb(pal.surface)).shadow_sm())
+                        .child(label(text,12.,if self.raw==raw{pal.ink}else{pal.muted}).font_weight(FontWeight::SEMIBOLD))
+                })))
+            .child(button(pal,Action::Copy,Some(Icon::Copy),tr("복사", "Copy"),Style::Quiet,can_save,cx).h(px(30.)).px(px(8.)))
+            .child(button(pal,Action::Toggle(Menu::Save),Some(Icon::Save),tr("저장", "Save"),Style::Outline,can_save && self.busy.is_none(),cx).h(px(31.)).px(px(9.)).child(icon(Icon::Down,12.,pal.secondary)));
+        col().flex_1().min_w(px(0.)).min_h(px(0.)).h_full().overflow_hidden().child(bar)
+            .when(has_page,|d|d.child(self.result_rows(cx)))
+            .when(!has_page,|d|d.child(self.empty_results(cx)))
+    }
+}

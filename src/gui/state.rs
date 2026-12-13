@@ -1,0 +1,362 @@
+use ocr_rs::locale::tr;
+use super::worker::{self, Event, Preview, PreviewRequest, Work};
+use super::preferences::{Preferences,Theme};
+use ocr_rs::locale::Language;
+use anyhow::Result;
+use gpui::{Context,FocusHandle,KeyDownEvent,RenderImage,ScrollHandle,Window,point,px};
+use ocr_rs::{Assets,Control,Document,Format,Page,batch::Settings,export,inference::{Device,Mode},source::EXTENSIONS};
+use std::{path::PathBuf,sync::{Arc,mpsc}};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Boxes {Off,Regions,Lines,Characters}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Menu {Mode,Device,Boxes,Save,Models,Batch,Files,Interface}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum Action {
+    Open, Folder, Install, Run, Batch, Cancel, CloseAll,
+    Toggle(Menu), Dismiss, Mode(Mode), Device(Device), Dpi(u32), Boxes(Boxes),
+    Select(usize), Remove(usize), Page(isize), Zoom(i32), Fit,
+    Save(Format), Include(Format), Copy, CopyBlock(usize), Raw(bool),
+    SelectBlock(usize,bool), ClearBlock,
+    SetLanguage(Language), SetTheme(Theme),
+}
+
+pub struct Entry {
+    pub path:PathBuf,
+    pub count:usize,
+    pub number:usize,
+    pub doc:Option<Arc<Document>>,
+    pub partial:Vec<Page>,
+    pub error:Option<String>,
+    pub running:bool,
+    pub settings:Option<Settings>,
+}
+
+impl Entry {
+    pub fn new(path:PathBuf)->Self {
+        Self{path,count:1,number:1,doc:None,partial:Vec::new(),error:None,running:false,settings:None}
+    }
+    pub fn name(&self)->String {self.path.file_name().unwrap_or_default().to_string_lossy().to_string()}
+    pub fn page(&self)->Option<&Page> {
+        let pages=self.doc.as_ref().map_or(&self.partial,|doc|&doc.pages);
+        pages.get(self.number-1)
+    }
+}
+
+pub struct Workspace {
+    pub ui:Preferences,
+    pub focus:FocusHandle,
+    pub assets:Assets,
+    pub ready:bool,
+    pub logo:Arc<RenderImage>,
+    pub entries:Vec<Entry>,
+    pub selected:usize,
+    pub selected_block:Option<usize>,
+    pub menu:Option<Menu>,
+    pub settings:Settings,
+    pub formats:Vec<Format>,
+    pub boxes:Boxes,
+    pub raw:bool,
+    pub preview:Option<Preview>,
+    pub preview_error:Option<String>,
+    pub zoom:i32, // 0 is fit page, otherwise percent of original width
+    pub preview_scroll:ScrollHandle,
+    pub result_scroll:ScrollHandle,
+    pub tabs:ScrollHandle,
+    pub message:String,
+    pub error:bool,
+    pub busy:Option<Control>,
+    pub progress:Option<(usize,usize)>,
+    pub preview_size:(f32,f32),
+    ticket:usize,
+    preview_tx:mpsc::Sender<PreviewRequest>,
+    events:UnboundedSender<Event>,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(stop)=&self.busy {stop.cancel();}
+    }
+}
+
+impl Workspace {
+    pub fn new(assets:Assets,inputs:Vec<PathBuf>,window:&mut Window,cx:&mut Context<Self>)->Self {
+        let ui=Preferences::load(&assets.root,window.appearance());
+        ui.apply(window);
+        let focus=cx.focus_handle();
+        focus.focus(window,cx);
+        let (tx,mut events)=tokio::sync::mpsc::unbounded_channel::<Event>();
+        cx.spawn(async move |this,cx|{
+            while let Some(msg)=events.recv().await {
+                if this.update(cx,|this,cx|this.handle(msg,cx)).is_err(){break;}
+            }
+        }).detach();
+        let logo=image::load_from_memory(include_bytes!("../../app.png")).unwrap().thumbnail(96,96).into_rgba8();
+        let mut logo=logo;
+        for p in logo.pixels_mut() {p.0.swap(0,2);}
+        let logo=Arc::new(RenderImage::new(vec![image::Frame::new(logo)]));
+        let mut state=Self{
+            ui,ready:assets.ready(),assets,focus,logo,entries:Vec::new(),selected:0,selected_block:None,menu:None,
+            settings:Settings::default(),formats:vec![Format::Md,Format::Pdf],boxes:Boxes::Lines,raw:false,
+            preview:None,preview_error:None,zoom:0,preview_scroll:ScrollHandle::new(),result_scroll:ScrollHandle::new(),
+            tabs:ScrollHandle::new(),message:tr("준비됨", "Ready").to_owned(),error:false,busy:None,progress:None,preview_size:(0.,0.),
+            ticket:0,preview_tx:worker::preview_worker(tx.clone()),events:tx,
+        };
+        if !inputs.is_empty() {state.discover(inputs,cx);}
+        state
+    }
+
+    pub fn current(&self)->Option<&Entry> {self.entries.get(self.selected)}
+    pub fn page(&self)->Option<&Page> {self.current().and_then(Entry::page)}
+    pub fn can_save_all(&self)->bool {
+        !self.entries.is_empty() && self.entries.iter().all(|e|e.doc.is_some() && e.settings.as_ref()==Some(&self.settings))
+    }
+
+    fn launch(&mut self,work:Work,label:&str) {
+        if self.busy.is_some() {return;}
+        self.menu=None;
+        self.message=label.to_owned();
+        self.error=false;
+        match work.launch(self.events.clone()) {
+            Ok(stop)=>self.busy=Some(stop),
+            Err(e)=>self.fail(e),
+        }
+    }
+    fn fail(&mut self,error:anyhow::Error) {
+        self.error=true;
+        self.message=format!("{error:#}");
+    }
+    pub fn discover(&mut self,paths:Vec<PathBuf>,cx:&mut Context<Self>) {
+        if !paths.is_empty() {
+            self.launch(Work::Discover(paths),tr("파일 목록 읽는 중", "Reading files…"));
+            cx.notify();
+        }
+    }
+
+    fn handle(&mut self,msg:Event,cx:&mut Context<Self>) {
+        match msg {
+            Event::Status(message)=>{
+                if !self.busy.as_ref().is_some_and(Control::cancelled){self.message=message;}
+            }
+            Event::Preview(ticket,result)=>{
+                if ticket!=self.ticket {return;}
+                match result {
+                    Ok(preview)=>{
+                        if let Some(entry)=self.entries.get_mut(self.selected) {entry.count=preview.count;}
+                        self.preview=Some(preview);
+                    }
+                    Err(e)=>self.preview_error=Some(format!("{e:#}")),
+                }
+            }
+            Event::Files(files)=>{
+                let mut known:std::collections::HashMap<_,_>=self.entries.iter().enumerate()
+                    .map(|(i,e)|(e.path.to_string_lossy().to_lowercase(),i)).collect();
+                let mut first=None;
+                for path in files {
+                    let index=*known.entry(path.to_string_lossy().to_lowercase()).or_insert_with(|| {
+                        self.entries.push(Entry::new(path));
+                        self.entries.len()-1
+                    });
+                    first.get_or_insert(index);
+                }
+                self.selected=first.unwrap_or(0);
+                self.repreview(cx);
+            }
+            Event::Start(i)=>{
+                if let Some(e)=self.entries.get_mut(i) {
+                    e.running=true;
+                    e.error=None;
+                    e.doc=None;
+                    e.partial.clear();
+                    if i==self.selected {self.selected_block=None;}
+                }
+                self.progress=Some((i+1,self.entries.len()));
+            }
+            Event::Page(i,p)=>if let Some(e)=self.entries.get_mut(i) {e.partial.push(p);},
+            Event::Result(i,result)=>if let Some(e)=self.entries.get_mut(i) {
+                e.running=false;
+                e.partial.clear();
+                match result {
+                    Ok(doc)=>{
+                        e.count=doc.total_pages;
+                        e.doc=Some(doc);
+                        e.settings=Some(self.settings.clone());
+                    }
+                    Err(error)=>e.error=Some(format!("{error:#}")),
+                }
+            }
+            Event::Finish(result)=>{
+                self.busy=None;
+                self.ready=self.assets.ready();
+                self.progress=None;
+                for e in &mut self.entries { e.running=false; }
+                match result {
+                    Ok(message)=>{self.error=false;self.message=message;}
+                    Err(e)=>self.fail(e),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn repreview(&mut self,cx:&mut Context<Self>) {
+        self.ticket+=1;
+        if let Some(old)=self.preview.take() {cx.drop_image(old.image,None);}
+        self.preview_error=None;
+        self.selected_block=None;
+        self.zoom=0;
+        self.preview_scroll.set_offset(point(px(0.),px(0.)));
+        self.result_scroll.set_offset(point(px(0.),px(0.)));
+        if let Some(e)=self.current() {
+            self.tabs.scroll_to_item(self.selected);
+            let _=self.preview_tx.send(PreviewRequest{ticket:self.ticket,path:e.path.clone(),page:e.number,dpi:self.settings.dpi});
+        }
+    }
+
+    fn copy(&mut self,index:Option<usize>)->Result<()> {
+        let text=if let Some(i)=index {
+            self.page().and_then(|p|p.blocks.get(i)).map(|b|b.markdown.clone())
+        } else {self.current().and_then(|e|e.doc.as_ref()).map(|d|d.markdown())};
+        if let Some(text)=text.filter(|t|!t.is_empty()) {
+            export::copy_text(&text)?;
+            self.message=if index.is_some() {tr("선택한 영역을 복사했습니다", "Block copied")}else{tr("문서 전체를 Markdown으로 복사했습니다", "Document copied as Markdown")}.to_owned();
+            self.error=false;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self,output:Option<PathBuf>) {
+        if self.entries.is_empty() {return;}
+        if !self.ready {self.menu=Some(Menu::Models);return;}
+        if let Some(dir)=&output && self.can_save_all() {
+            let docs=self.entries.iter().filter_map(|e|e.doc.clone()).collect();
+            self.launch(Work::SaveAll(docs,dir.clone(),self.formats.clone()),tr("일괄 저장 준비 중", "Preparing batch export"));
+            return;
+        }
+        let files=self.entries.iter().enumerate().map(|(i,e)|(i,e.path.clone())).collect();
+        self.launch(Work::Recognize{assets:self.assets.clone(),settings:self.settings.clone(),files,output:output.map(|d|(d,self.formats.clone()))},tr("인식 준비 중", "Preparing OCR…"));
+    }
+
+    fn select_block(&mut self,i:usize,from_image:bool) {
+        self.selected_block=Some(i);
+        if from_image {
+            self.raw=false;
+            self.result_scroll.scroll_to_item(i);
+        } else if let Some(page)=self.page() && let Some(b)=page.blocks.get(i) {
+            let [x,y]=b.quad.point(0.5,0.5);
+            let (w,h)=self.preview_size;
+            let area=self.preview_scroll.bounds().size;
+            let x=(x/page.width as f32*w+20.-f32::from(area.width)*0.5).max(0.);
+            let y=(y/page.height as f32*h+20.-f32::from(area.height)*0.5).max(0.);
+            let max=self.preview_scroll.max_offset();
+            self.preview_scroll.set_offset(point(-px(x).min(max.x),-px(y).min(max.y)));
+        }
+    }
+
+    pub fn act(&mut self,action:Action,window:&mut Window,cx:&mut Context<Self>) {
+        use Action::*;
+        let menu=self.menu.take();
+        let busy=self.busy.is_some();
+        match action {
+            Dismiss=>{},
+            SetLanguage(_) | SetTheme(_)=>{
+                if let SetLanguage(language)=action {self.ui.language=language;}
+                if let SetTheme(theme)=action {self.ui.theme=theme;}
+                self.ui.apply(window);
+                if !busy {self.message=tr("준비됨", "Ready").to_owned();self.error=false;}
+                if let Err(e)=self.ui.save(&self.assets.root) {self.fail(e);}
+                self.menu=Some(Menu::Interface);
+            }
+            Toggle(which)=>if menu!=Some(which){self.menu=Some(which);},
+            Open if !busy=>{
+                let picked=rfd::FileDialog::new().set_parent(window).set_title(tr("PDF 및 이미지 열기", "Open PDFs and images"))
+                    .add_filter(tr("PDF 및 이미지", "PDFs and images"),EXTENSIONS).add_filter("PDF",&["pdf"]).pick_files();
+                if let Some(paths)=picked {self.discover(paths,cx);}
+            }
+            Folder if !busy=>{
+                if let Some(path)=rfd::FileDialog::new().set_parent(window).set_title(tr("폴더 추가 · 하위 폴더 포함", "Add folder and subfolders")).pick_folder(){
+                    self.discover(vec![path],cx);
+                }
+            }
+            Remove(i) if !busy && i<self.entries.len()=>{
+                self.entries.remove(i);
+                if self.selected>i {self.selected-=1;}
+                self.selected=self.selected.min(self.entries.len().saturating_sub(1));
+                self.repreview(cx);
+            }
+            CloseAll if !busy=>{
+                self.entries.clear();
+                self.selected=0;
+                self.repreview(cx);
+                self.message=tr("준비됨", "Ready").into();
+                self.error=false;
+            }
+            Select(i) if i<self.entries.len()=>{self.selected=i;self.repreview(cx);}
+            Page(delta)=>if let Some(e)=self.entries.get_mut(self.selected) {
+                let next=e.number.saturating_add_signed(delta).clamp(1,e.count);
+                if next!=e.number {e.number=next;self.repreview(cx);}
+            }
+            Run if !busy=>self.run(None),
+            Batch if !busy && !self.formats.is_empty()=>{
+                if let Some(path)=rfd::FileDialog::new().set_parent(window).set_title(tr("일괄 저장할 폴더 선택", "Select a batch output folder")).pick_folder() {
+                    self.run(Some(path));
+                }
+            }
+            Cancel=>if let Some(stop)=&self.busy {stop.cancel();self.message=tr("취소 중…", "Cancelling…").to_owned();},
+            Install if !busy=>self.launch(Work::Install(self.assets.clone()),tr("다운로드 준비 중", "Preparing download…")),
+            Mode(m) if !busy=>self.settings.mode=m,
+            Device(d) if !busy=>self.settings.device=d,
+            Dpi(dpi) if !busy=>{self.settings.dpi=dpi;self.repreview(cx);}
+            Boxes(b)=>self.boxes=b,
+            Fit=>{self.zoom=0;self.preview_scroll.set_offset(point(px(0.),px(0.)));}
+            Zoom(delta)=>if let Some(p)=&self.preview {
+                let current=if self.zoom==0 {(self.preview_size.0*100./p.width as f32).round() as i32}else{self.zoom};
+                self.zoom=if delta>0 {current+(current/4).max(2)}else{current-(current/5).max(2)}.clamp(1,500);
+            }
+            Raw(v)=>{self.raw=v;self.result_scroll.set_offset(point(px(0.),px(0.)));}
+            SelectBlock(i,left)=>self.select_block(i,left),
+            ClearBlock=>self.selected_block=None,
+            Copy=>if let Err(e)=self.copy(None){self.fail(e);}
+            CopyBlock(i)=>if let Err(e)=self.copy(Some(i)){self.fail(e);}
+            Include(f)=>{
+                if self.formats.contains(&f){self.formats.retain(|v|*v!=f);}else{self.formats.push(f);}
+                self.menu=Some(super::state::Menu::Batch);
+            }
+            Save(f) if !busy=>if let Some(e)=self.current() && let Some(doc)=e.doc.clone() {
+                let name=format!("{}.ocr.{}",e.path.file_stem().unwrap_or_default().to_string_lossy(),f.ext());
+                let dialog=rfd::FileDialog::new().set_parent(window).add_filter(f.ext(),&[f.ext()]).set_file_name(name);
+                if let Some(mut path)=dialog.save_file() {
+                    if path.extension().is_none() {path.set_extension(f.ext());}
+                    self.launch(Work::Save(doc,f,path),tr("저장 중", "Saving…"));
+                }
+            }
+            _=>{}
+        }
+        cx.notify();
+    }
+
+    pub fn key(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>) {
+        let key=&event.keystroke;
+        let action=match (key.modifiers.control,key.key.as_str()) {
+            (true,",")=>Action::Toggle(Menu::Interface),
+            (true,"o") if key.modifiers.shift=>Action::Folder,
+            (true,"o")=>Action::Open,
+            (true,"enter")=>Action::Run,
+            (true,"s") if self.current().is_some_and(|e|e.doc.is_some())=>Action::Toggle(Menu::Save),
+            (true,"c")=>Action::Copy,
+            (true,"+"|"=")=>Action::Zoom(1),
+            (true,"-")=>Action::Zoom(-1),
+            (true,"0")=>Action::Fit,
+            (false,"pageup")=>Action::Page(-1),
+            (false,"pagedown")=>Action::Page(1),
+            (false,"escape") if self.menu.is_some()=>Action::Dismiss,
+            (false,"escape") if self.busy.is_some()=>Action::Cancel,
+            (false,"escape")=>Action::ClearBlock,
+            _=>return,
+        };
+        self.act(action,window,cx);
+    }
+}

@@ -1,3 +1,5 @@
+mod ocr;
+mod mcp;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ocr_rs::{Assets, Control};
@@ -15,6 +17,16 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// MCP 표준 입출력 서버
+    Mcp {
+        /// 접근할 수 있는 폴더 제한 (반복 가능)
+        #[arg(long="allow-root")]
+        roots:Vec<PathBuf>,
+    },
+    /// 문서 인식. 한 파일은 기본적으로 Markdown을 표준 출력에 표시합니다.
+    Ocr(ocr::Ocr),
+    /// 여러 문서를 순서대로 인식해 파일별로 저장
+    Batch(ocr::Ocr),
     /// 모델 설치 및 확인
     Models {
         #[command(subcommand)]
@@ -28,10 +40,14 @@ enum ModelAction { Status, Download, Verify }
 fn main() -> Result<()> {
     let args=Args::parse();
     let assets=Assets::new(args.model_dir)?;
-    let control=Control::new(|m| eprintln!("{m}"));
+    let quiet=matches!(&args.command,Command::Ocr(r)|Command::Batch(r) if r.quiet);
+    let control=Control::new(move |m| if !quiet {eprintln!("{m}")});
     let stop=control.clone();
-    ctrlc::set_handler(move || stop.cancel())?;
+    if !matches!(&args.command,Command::Mcp{..}) {ctrlc::set_handler(move || stop.cancel())?;}
     match args.command {
+        Command::Mcp{roots}=>mcp::serve(assets,roots)?,
+        Command::Ocr(options)=>options.run(&assets,&control,false)?,
+        Command::Batch(options)=>options.run(&assets,&control,true)?,
         Command::Models {action} => {
             match action {
                 ModelAction::Download => assets.install(&control)?,
