@@ -181,6 +181,18 @@ impl Workspace {
                     cx,
                 )
             })
+            .child(
+                square(
+                    pal,
+                    "run-options",
+                    Action::Toggle(Menu::Run),
+                    Icon::Down,
+                    idle && !self.entries.is_empty(),
+                    cx,
+                )
+                .size(px(37.))
+                .ml(px(-8.)),
+            )
     }
 
     fn file_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {

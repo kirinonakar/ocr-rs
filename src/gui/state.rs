@@ -2,7 +2,10 @@ use super::interaction::Interaction;
 use super::preferences::{Preferences, Theme};
 use super::worker::{self, Event, Input, ModelWorker, Preview, PreviewRequest, Work};
 use anyhow::Result;
-use gpui::{Context, FocusHandle, KeyDownEvent, RenderImage, ScrollHandle, Window, point, px};
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, KeyDownEvent, RenderImage, ScrollHandle,
+    Subscription, Window, point, px,
+};
 use ocr_rs::locale::Language;
 use ocr_rs::locale::tr;
 use ocr_rs::{
@@ -39,6 +42,7 @@ pub enum Menu {
     Device,
     Boxes,
     Save,
+    Run,
     Models,
     Batch,
     Files,
@@ -87,7 +91,16 @@ pub enum Action {
     Mcp(bool),
     Reload,
     Retry(Mode),
+    Rerun(Target),
     Undo,
+}
+
+/// Scope of a forced re-recognition that ignores previously finished results.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Document,
+    Page,
+    All,
 }
 
 pub struct Entry {
@@ -132,6 +145,14 @@ impl Entry {
     }
 }
 
+/// A block that is being corrected where it sits in the results list.
+pub struct Editing {
+    pub index: usize,
+    pub editor: Entity<super::editor::BlockEditor>,
+    _events: Subscription,
+    _blur: Subscription,
+}
+
 pub struct Workspace {
     pub ui: Preferences,
     pub options: ocr_rs::output_options::OutputOptions,
@@ -150,6 +171,7 @@ pub struct Workspace {
     pub entries: Vec<Entry>,
     pub selected: usize,
     pub selected_block: Option<usize>,
+    pub editing: Option<Editing>,
     pub menu: Option<Menu>,
     pub settings: Settings,
     pub formats: Vec<Format>,
@@ -237,6 +259,7 @@ impl Workspace {
             entries: Vec::new(),
             selected: 0,
             selected_block: None,
+            editing: None,
             menu: None,
             settings: Settings {
                 skip_pdf_text: options.skip_pdf_text,
@@ -513,6 +536,7 @@ impl Workspace {
 
     fn repreview(&mut self, cx: &mut Context<Self>) {
         self.ticket += 1;
+        self.editing = None;
         self.interaction.clear_selection();
         if let Some(old) = self.preview.take() {
             cx.drop_image(old.image, None);
@@ -559,13 +583,13 @@ impl Workspace {
         Ok(())
     }
 
-    fn run(&mut self, output: Option<PathBuf>) {
+    fn run(&mut self, output: Option<PathBuf>, target: Option<Target>) {
         if self.entries.is_empty() {
             return;
         }
         let multiple = self.entries.len() > 1;
         let reuse = multiple || output.is_some();
-        if output.is_none() && multiple && self.pending() == 0 {
+        if output.is_none() && multiple && self.pending() == 0 && target.is_none() {
             self.message = tr(
                 "모든 문서의 인식이 끝났습니다",
                 "All documents are already recognized",
@@ -573,16 +597,25 @@ impl Workspace {
             .to_owned();
             return;
         }
-        if (!reuse || self.pending() > 0) && (!self.ready || self.model_error.is_some()) {
+        if (target.is_some() || !reuse || self.pending() > 0)
+            && (!self.ready || self.model_error.is_some())
+        {
             self.menu = Some(Menu::Models);
             return;
         }
         let files = self
             .entries
             .iter()
-            .map(|e| Input {
+            .enumerate()
+            .map(|(i, e)| Input {
                 path: e.path.clone(),
-                completed: if reuse || !e.complete() {
+                completed: if target.is_some_and(|t| match t {
+                    Target::All => true,
+                    Target::Document => i == self.selected,
+                    Target::Page => false,
+                }) {
+                    None
+                } else if reuse || !e.complete() {
                     e.doc.clone()
                 } else {
                     None
@@ -595,7 +628,11 @@ impl Workspace {
                 files,
                 output: output.map(|d| (d, self.formats.clone())),
             },
-            tr("작업 준비 중", "Preparing job"),
+            if target.is_some() {
+                tr("다시 인식 준비 중", "Preparing to re-recognize")
+            } else {
+                tr("작업 준비 중", "Preparing job")
+            },
         );
     }
 
@@ -631,6 +668,67 @@ impl Workspace {
             )
             .into();
         }
+    }
+
+    /// Correct a block where it sits in the results list.
+    fn begin_edit(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.index == i)
+        {
+            return;
+        }
+        let Some(text) = self
+            .page()
+            .and_then(|page| page.blocks.get(i))
+            .map(|block| block.text.clone())
+        else {
+            return;
+        };
+        let palette = self.ui.theme.palette();
+        let font = self.output_font();
+        let editor = cx.new(|cx| super::editor::BlockEditor::new(text, font, palette, cx));
+        let focus = editor.read(cx).focus.clone();
+        let entity = cx.entity();
+        let events = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, event: &super::editor::EditorEvent, window, cx| {
+                let apply = matches!(event, super::editor::EditorEvent::Apply);
+                this.finish_edit(apply, window, cx);
+            },
+        );
+        let deferred = entity.clone();
+        let blur = cx.on_blur(&focus, window, move |_, window, cx| {
+            let entity = deferred.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = entity.update(cx, |this, cx| this.finish_edit(true, window, cx));
+            });
+        });
+        self.selected_block = Some(i);
+        self.result_scroll.scroll_to_item(i);
+        self.editing = Some(Editing {
+            index: i,
+            editor,
+            _events: events,
+            _blur: blur,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn finish_edit(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        if apply {
+            let text = editing.editor.read(cx).text();
+            self.edit_block(editing.index, text);
+        }
+        drop(editing);
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn select_block(&mut self, i: usize, from_image: bool) {
@@ -746,6 +844,22 @@ impl Workspace {
                     );
                 }
             }
+            Rerun(Target::Page) if !busy => {
+                if let Some(entry) = self.current()
+                    && let Some(doc) = entry.doc.clone()
+                {
+                    self.launch(
+                        Work::RetryPage {
+                            index: self.selected,
+                            number: entry.number,
+                            doc,
+                            settings: self.settings.clone(),
+                        },
+                        tr("페이지 다시 인식 중", "Re-recognizing page"),
+                    );
+                }
+            }
+            Rerun(target) if !busy => self.run(None, Some(target)),
             Undo if !busy => {
                 if let Some(e) = self.entries.get_mut(self.selected)
                     && let Some((n, old)) = e.undo.take()
@@ -794,7 +908,7 @@ impl Workspace {
                     }
                 }
             }
-            Run if !busy => self.run(None),
+            Run if !busy => self.run(None, None),
             Batch if !busy && !self.formats.is_empty() => self.pick(action, window, cx),
             Cancel => {
                 if let Some(stop) = &self.busy {
@@ -839,6 +953,7 @@ impl Workspace {
                 }
             }
             View(tab) => {
+                self.editing = None;
                 self.tab = tab;
                 self.result_scroll.set_offset(point(px(0.), px(0.)));
             }
@@ -853,27 +968,7 @@ impl Workspace {
                 }
             }
             EditBlock(i) if !busy => {
-                if let Some(block) = self.page().and_then(|p| p.blocks.get(i)) {
-                    match super::editor::open(window, &block.text) {
-                        Err(e) => self.fail(e),
-                        Ok(rx) => {
-                            self.picking = true;
-                            cx.spawn(async move |this, cx| {
-                                let result = rx.await.unwrap_or_else(|e| Err(e.into()));
-                                let _ = this.update(cx, |s, cx| {
-                                    s.picking = false;
-                                    match result {
-                                        Ok(Some(text)) => s.edit_block(i, text),
-                                        Ok(None) => {}
-                                        Err(e) => s.fail(e),
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                }
+                self.begin_edit(i, window, cx);
             }
             CopyBlock(i) => {
                 if let Err(e) = self.copy(Some(i)) {
@@ -955,7 +1050,7 @@ impl Workspace {
                                 s.fail(e);
                             }
                         }
-                        Action::Batch => s.run(Some(path)),
+                        Action::Batch => s.run(Some(path), None),
                         Action::Save(f) => {
                             if let Some(doc) = doc {
                                 if path.extension().is_none() {

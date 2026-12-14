@@ -214,7 +214,10 @@ fn add_line(buf: &mut String, line: &Line, transform: Affine, font: &Font) -> Re
     let up = point(0.5, 0.) - point(0.5, 1.);
     let mut units = 0.;
     let mut encoded = String::new();
-    for c in line.text.chars().filter(|c| !c.is_control()) {
+    for c in crate::inline::plain(&line.text)
+        .chars()
+        .filter(|c| !c.is_control())
+    {
         units += width(c) as f64 / 1000.;
         write!(encoded, "{:04X}", font.codes[&c])?;
     }

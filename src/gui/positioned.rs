@@ -87,6 +87,31 @@ fn spans_for(line: &Line, bold: bool, spans: &mut Vec<Span>) {
             }
         }
     } else {
+        let pieces = ocr_rs::inline::pieces(&line.text);
+        if pieces.len() > 1 {
+            // Split the measured box by character count so raised or lowered
+            // scripts stay inside the line they belong to.
+            let chars = |t: &str| t.chars().filter(|c| !c.is_control()).count().max(1);
+            let total = pieces.iter().map(|p| chars(p.text())).sum::<usize>() as f32;
+            let [left, top, right, bottom] = line.quad.bounds();
+            let script = (bottom - top) * 0.72;
+            let mut x = left;
+            for piece in pieces {
+                let width = (right - left) * chars(piece.text()) as f32 / total;
+                let [y, end] = match piece {
+                    ocr_rs::inline::Piece::Text(_) => [top, bottom],
+                    ocr_rs::inline::Piece::Sup(_) => [top, top + script],
+                    ocr_rs::inline::Piece::Sub(_) => [bottom - script, bottom],
+                };
+                spans.push(Span {
+                    text: piece.text().replace(['\r', '\n', '\t'], " ").into(),
+                    bounds: [x, y, x + width, end],
+                    bold,
+                });
+                x += width;
+            }
+            return;
+        }
         spans.push(Span {
             text: line.text.replace(['\r', '\n', '\t'], " ").into(),
             bounds: line.quad.bounds(),

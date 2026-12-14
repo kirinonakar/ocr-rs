@@ -151,9 +151,7 @@ struct Cell<'a> {
 }
 
 fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    crate::inline::html(text)
 }
 
 fn escape_md(text: &str) -> String {

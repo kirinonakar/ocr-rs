@@ -97,9 +97,16 @@ impl Workspace {
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.result_scroll);
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|editing| (editing.index, editing.editor.clone()));
         for (i, block) in page.blocks.iter().enumerate() {
             let (name, symbol, color) = kind_style(pal, &block.kind);
             let selected = Some(i) == self.selected_block;
+            let in_place = editing
+                .as_ref()
+                .and_then(|(index, editor)| (*index == i).then(|| editor.clone()));
             let top = row()
                 .gap(px(7.))
                 .mb(px(7.))
@@ -135,8 +142,31 @@ impl Workspace {
                     )
                     .size(px(23.)),
                 );
-            body = body.child(
-                press(("result", i), Action::SelectBlock(i, false), true, cx)
+            let content = col()
+                .w_full()
+                .px(px(20.))
+                .pt(px(12.))
+                .pb(px(17.))
+                .border_b_1()
+                .border_color(rgb(pal.divider))
+                .child(top)
+                .child(match &in_place {
+                    Some(editor) => div()
+                        .w_full()
+                        .pt(px(6.))
+                        .child(editor.clone())
+                        .into_any_element(),
+                    None => result_body(pal, block).into_any_element(),
+                });
+            body = body.child(match in_place {
+                Some(_) => col()
+                    .w_full()
+                    .bg(rgb(pal.selected))
+                    .border_l(px(3.))
+                    .border_color(rgb(color))
+                    .child(content)
+                    .into_any_element(),
+                None => press(("result", i), Action::SelectBlock(i, false), true, cx)
                     .flex_col()
                     .items_start()
                     .w_full()
@@ -144,18 +174,9 @@ impl Workspace {
                     .when(!selected, |d| d.hover(move |d| d.bg(rgb(pal.hover))))
                     .border_l(px(3.))
                     .border_color(rgb(if selected { color } else { pal.surface }))
-                    .child(
-                        col()
-                            .w_full()
-                            .px(px(20.))
-                            .pt(px(12.))
-                            .pb(px(17.))
-                            .border_b_1()
-                            .border_color(rgb(pal.divider))
-                            .child(top)
-                            .child(result_body(pal, block)),
-                    ),
-            );
+                    .child(content)
+                    .into_any_element(),
+            });
         }
         if page.blocks.is_empty() {
             body = body.child(

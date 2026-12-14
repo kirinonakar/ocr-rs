@@ -6,6 +6,7 @@ pub mod locale;
 pub use document::{Bar, Block, Cell, Document, Line, Page, Quad, Table, suitable_math};
 pub mod export;
 pub mod inference;
+pub mod inline;
 pub use export::Format;
 pub mod source;
 pub use source::Source;

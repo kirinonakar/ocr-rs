@@ -114,7 +114,7 @@ pub fn markdown(s: &str) -> String {
     let mut out = String::new();
     for part in runs(s, false) {
         match part {
-            Run::Text(t) => out.push_str(t),
+            Run::Text(t) => out.push_str(&crate::inline::markdown(t)),
             Run::Math(t) => {
                 out.push('$');
                 out.push_str(&decode(t));

@@ -7,12 +7,16 @@ use std::{fs, path::Path};
 const LABEL: &str = "한글 日本語 A&B <script>alert(1)</script> 😀";
 
 fn recognized(path: &Path) -> Result<Document> {
+    recognized_with(path, LABEL)
+}
+
+fn recognized_with(path: &Path, label: &str) -> Result<Document> {
     let source = Source::open(path)?;
     let mut pages = Vec::new();
     for number in 1..=source.count() {
         let image = source.render(number, 144)?;
         let quad = Quad::rect(50., 44., image.width() as f32 - 100., 32.);
-        let text = format!("{LABEL} {number}");
+        let text = format!("{label} {number}");
         let line = Line {
             quad,
             text: text.clone(),
@@ -97,6 +101,33 @@ fn pure_html_does_not_require_source_or_duplicate_text() -> Result<()> {
         assert!(!html.contains(forbidden));
     }
     assert!(html.contains("aspect-ratio:680/140") && html.contains("textLength=\"580.000\""));
+    Ok(())
+}
+
+#[test]
+fn scripts_render_in_markdown_positioned_html_and_text() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("scripts.png");
+    RgbImage::from_pixel(640, 120, Rgb([255, 255, 255])).save(&image)?;
+    let doc = recognized_with(&image, "H<sub>2</sub>O x<sup>2</sup> <script>")?;
+    let control = Control::default();
+
+    let html_path = dir.path().join("scripts.html");
+    save(&doc, Format::Html, &html_path, false, &control)?;
+    let html = fs::read_to_string(html_path)?;
+    assert!(html.contains("<tspan dy=\"0.22em\" font-size=\"0.72em\">2</tspan>"));
+    assert!(html.contains("<tspan dy=\"-0.38em\" font-size=\"0.72em\">2</tspan>"));
+    assert!(!html.contains("&lt;sub&gt;") && !html.contains("&lt;sup&gt;"));
+    assert!(html.contains("&lt;script&gt;"));
+
+    let md_path = dir.path().join("scripts.md");
+    save(&doc, Format::Md, &md_path, false, &control)?;
+    let markdown = fs::read_to_string(md_path)?;
+    assert!(markdown.contains("H<sub>2</sub>O x<sup>2</sup>"));
+
+    let txt_path = dir.path().join("scripts.txt");
+    save(&doc, Format::Txt, &txt_path, false, &control)?;
+    assert_eq!(fs::read_to_string(txt_path)?.trim(), "H2O x2 <script> 1");
     Ok(())
 }
 

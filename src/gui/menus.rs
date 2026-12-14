@@ -368,6 +368,54 @@ impl Workspace {
                         pal.muted,
                     ))
                 })),
+            Menu::Run => {
+                let page = self.current().map_or(1, |e| e.number);
+                base.right(px(15.))
+                    .top(top)
+                    .w(px(272.))
+                    .child(group(pal, tr("인식", "Recognition")))
+                    .child(item(
+                        pal,
+                        Action::Run,
+                        tr(
+                            "실행 · 미인식 페이지부터",
+                            "Run · from the first pending page",
+                        ),
+                        Icon::Scan,
+                        false,
+                        cx,
+                    ))
+                    .child(group(pal, tr("다시 인식", "Re-recognize")))
+                    .child(item(
+                        pal,
+                        Action::Rerun(Target::Document),
+                        tr("현재 문서 다시 인식", "Re-recognize this document"),
+                        Icon::Doc,
+                        false,
+                        cx,
+                    ))
+                    .child(item(
+                        pal,
+                        Action::Rerun(Target::Page),
+                        &message!(
+                            "현재 페이지 다시 인식 · {page}쪽",
+                            "Re-recognize page {page}"
+                        ),
+                        Icon::Bitmap,
+                        false,
+                        cx,
+                    ))
+                    .when(self.entries.len() > 1, |d| {
+                        d.child(item(
+                            pal,
+                            Action::Rerun(Target::All),
+                            tr("모든 문서 다시 인식", "Re-recognize all documents"),
+                            Icon::Stack,
+                            false,
+                            cx,
+                        ))
+                    })
+            }
             Menu::Files => base
                 .left(px(12.))
                 .top(px(TOOLBAR + tabs - 4.))

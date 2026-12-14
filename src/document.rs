@@ -226,7 +226,7 @@ impl Page {
     pub fn text(&self) -> String {
         self.blocks
             .iter()
-            .map(|b| b.text.as_str())
+            .map(|b| crate::inline::plain(&b.text))
             .collect::<Vec<_>>()
             .join("\n\n")
     }

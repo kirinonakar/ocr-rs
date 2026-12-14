@@ -121,6 +121,7 @@ struct Runs {
     italic: bool,
     link: bool,
     strike: bool,
+    script: Option<bool>,
 }
 impl Runs {
     fn add(&mut self, text: &str, code: bool, pal: Palette) {
@@ -149,11 +150,18 @@ impl Runs {
         }
         let text = StyledText::new(std::mem::take(&mut self.text))
             .with_highlights(std::mem::take(&mut self.spans));
-        let size = match heading {
+        let base = match heading {
             1 => 24.,
             2 => 20.,
             3.. => 17.,
             _ => 15.,
+        };
+        // A highlight cannot change the size, so a script gets its own box.
+        let size = if self.script.is_some() { base * 0.68 } else { base };
+        let shift = match self.script {
+            Some(true) => -base * 0.34,
+            Some(false) => base * 0.14,
+            None => 0.,
         };
         Some(
             div()
@@ -161,6 +169,7 @@ impl Runs {
                 .line_height(px(size * 1.62))
                 .text_color(rgb(pal.ink))
                 .min_w(px(0.))
+                .when(shift != 0., |d| d.relative().top(px(shift)))
                 .when(heading > 0, |d| d.font_weight(FontWeight::BOLD))
                 .when(code, |d| d.bg(rgb(pal.pale)).p(px(9.)).rounded(px(6.)))
                 .when(quote, |d| {
@@ -174,11 +183,52 @@ impl Runs {
     }
 }
 
+/// Script level of an inline `<sup>`/`<sub>` tag, `None` for other markup.
+fn script(tag: &str) -> Option<Option<bool>> {
+    let name = tag
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    let (closing, name) = match name.strip_prefix('/') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, name),
+    };
+    let sup = name.eq_ignore_ascii_case("sup");
+    if !sup && !name.eq_ignore_ascii_case("sub") {
+        return None;
+    }
+    Some(if closing { None } else { Some(sup) })
+}
+
+/// Inline scripts for text the markdown parser never sees, usually a line that
+/// math split apart.
+fn scripted(text: &str, pal: Palette) -> Div {
+    const SIZE: f32 = 15.;
+    let pieces = ocr_rs::inline::pieces(text);
+    if pieces.len() < 2 {
+        return label(text, SIZE, pal.ink).line_height(px(SIZE * 1.67));
+    }
+    row().flex_wrap().gap(px(1.)).children(
+        pieces.into_iter().map(|piece| match piece {
+            ocr_rs::inline::Piece::Text(t) => {
+                label(t, SIZE, pal.ink).line_height(px(SIZE * 1.67))
+            }
+            ocr_rs::inline::Piece::Sup(t) => label(t, SIZE * 0.68, pal.ink)
+                .relative()
+                .top(px(-SIZE * 0.34)),
+            ocr_rs::inline::Piece::Sub(t) => label(t, SIZE * 0.68, pal.ink)
+                .relative()
+                .top(px(SIZE * 0.14)),
+        }),
+    )
+}
+
 /// Keep header levels, line breaks, emphasis, inline code and math. Tables
 /// are rendered from the original cells, including escaped pipes in labels.
 pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
     if block.kind == "vertical_text" {
-        return label(&block.text, 16., pal.ink).line_height(px(26.));
+        return label(ocr_rs::inline::plain(&block.text), 16., pal.ink).line_height(px(26.));
     }
     if !block.is_formula()
         && block.table.is_none()
@@ -194,9 +244,7 @@ pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
                     ocr_rs::math::runs(line, false)
                         .into_iter()
                         .map(|part| match part {
-                            ocr_rs::math::Run::Text(t) => {
-                                label(t.replace('~', " "), 15., pal.ink).line_height(px(25.))
-                            }
+                            ocr_rs::math::Run::Text(t) => scripted(&t.replace('~', " "), pal),
                             ocr_rs::math::Run::Math(t) => equation(t, width, pal, false),
                         }),
                 )
@@ -265,7 +313,10 @@ pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
                 flush_row!();
                 heading = 0;
             }
-            Event::End(TagEnd::Paragraph | TagEnd::Item) => flush_row!(),
+            Event::End(TagEnd::Paragraph | TagEnd::Item) => {
+                flush_row!();
+                runs.script = None;
+            }
             Event::End(TagEnd::CodeBlock) => {
                 flush_row!();
                 code = false;
@@ -278,7 +329,14 @@ pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
             Event::End(TagEnd::Emphasis) => runs.italic = false,
             Event::End(TagEnd::Strikethrough) => runs.strike = false,
             Event::End(TagEnd::Link) => runs.link = false,
-            Event::Text(s) | Event::InlineHtml(s) | Event::Html(s) => runs.add(&s, false, pal),
+            Event::InlineHtml(s) => match script(&s) {
+                Some(level) => {
+                    flush_text!();
+                    runs.script = level;
+                }
+                None => runs.add(&s, false, pal),
+            },
+            Event::Text(s) | Event::Html(s) => runs.add(&s, false, pal),
             Event::Code(s) => runs.add(&s, true, pal),
             Event::SoftBreak | Event::HardBreak => flush_row!(),
             Event::Rule => {

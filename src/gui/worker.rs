@@ -131,6 +131,12 @@ pub enum Work {
         selection: Quad,
         mode: Mode,
     },
+    RetryPage {
+        index: usize,
+        number: usize,
+        doc: Arc<Document>,
+        settings: Settings,
+    },
     Save(Arc<Document>, Format, PathBuf),
 }
 
@@ -302,6 +308,42 @@ impl Work {
                 Ok(tr(
                     "선택 영역을 다시 인식했습니다 · Ctrl+Z로 취소",
                     "Selection recognized · Ctrl+Z to undo",
+                )
+                .to_owned())
+            }
+            Work::RetryPage {
+                index,
+                number,
+                doc,
+                settings,
+            } => {
+                let engine = engine.context(tr("모델 준비 실패", "Model not ready"))?;
+                engine.set_mode(settings.mode)?;
+                let source = Source::open(&doc.source)?;
+                if source.fingerprint() != doc.source_sha256 || source.count() != doc.total_pages {
+                    anyhow::bail!(tr(
+                        "원본 파일이 바뀌어 이 페이지를 다시 인식할 수 없습니다",
+                        "The original file changed, so this page cannot be re-recognized"
+                    ));
+                }
+                let result = engine.run_filtered(
+                    &source,
+                    doc.dpi,
+                    settings.skip_pdf_text,
+                    Some(&number.to_string()),
+                    control,
+                    |_| {},
+                )?;
+                control.check()?;
+                let page = result
+                    .pages
+                    .into_iter()
+                    .next()
+                    .context(tr("페이지 결과가 없습니다", "No page result"))?;
+                let _ = events.send(Event::Corrected(index, number, page));
+                Ok(tr(
+                    "페이지를 다시 인식했습니다 · Ctrl+Z로 취소",
+                    "Page recognized · Ctrl+Z to undo",
                 )
                 .to_owned())
             }

@@ -12,14 +12,7 @@ use std::io::Write;
 const FIT: &str = r#"document.fonts.ready.then(()=>{for(const e of document.querySelectorAll('.equation>span')){const p=e.parentElement;const k=Math.min(1,p.clientWidth/Math.max(1,e.scrollWidth),p.clientHeight/Math.max(1,e.scrollHeight));e.style.transform='scale('+k+')'}})"#;
 
 fn escape(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    crate::inline::escape(s)
 }
 
 const CSS: &str = r#"<style>
@@ -135,7 +128,7 @@ fn mixed(
     let mut content = String::new();
     for run in runs {
         match run {
-            Run::Text(s) => content.push_str(&escape(&s.replace('~', " "))),
+            Run::Text(s) => content.push_str(&crate::inline::html(&s.replace('~', " "))),
             Run::Math(s) => content.push_str(
                 &converter
                     .and_then(|m| mathml(m, s))
@@ -197,7 +190,7 @@ fn write_line(line: &Line, parent: Quad, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
     let pos = placement(quad, parent);
-    let value = escape(&line.text);
+    let value = crate::inline::svg(&line.text);
     write!(
         out,
         r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="{pos}" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none">"#
