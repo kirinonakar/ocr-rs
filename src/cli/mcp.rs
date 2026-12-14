@@ -22,12 +22,12 @@ pub fn serve(assets: Assets, roots: Vec<PathBuf>) -> Result<()> {
         .into_iter()
         .map(|p| {
             p.canonicalize()
-                .with_context(|| format!("허용 폴더 확인 실패 · {}", p.display()))
+                .with_context(|| format!("Failed to resolve allowed folder · {}", p.display()))
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(
         roots.iter().all(|r| r.is_dir()),
-        "--allow-root는 폴더여야 합니다"
+        "--allow-root must be a folder"
     );
     let (tx, mut rx) = mpsc::channel::<Request>(8);
     let worker = std::thread::Builder::new()
@@ -60,7 +60,7 @@ pub fn serve(assets: Assets, roots: Vec<PathBuf>) -> Result<()> {
         })?;
     worker
         .join()
-        .map_err(|_| anyhow::anyhow!("OCR 작업 스레드 오류"))
+        .map_err(|_| anyhow::anyhow!("OCR worker thread failed"))
 }
 
 struct Server(mpsc::Sender<Request>);
@@ -221,11 +221,11 @@ fn allow(path: &Path, roots: &[PathBuf]) -> Result<()> {
     let existing = absolute
         .ancestors()
         .find(|p| p.exists())
-        .context("경로를 확인할 수 없습니다")?;
+        .context("Cannot resolve path")?;
     let resolved = existing.canonicalize()?;
     ensure!(
         roots.iter().any(|r| resolved.starts_with(r)),
-        "허용 폴더 밖의 경로입니다 · {}",
+        "Path is outside the allowed folders · {}",
         path.display()
     );
     Ok(())
@@ -235,7 +235,7 @@ impl Worker {
     fn invoke(&mut self, name: &str, args: Value, control: &Control) -> Result<CallToolResult> {
         control.check()?;
         if matches!(name, "models_status" | "models_download") {
-            ensure!(args == json!({}), "모델 도구는 인수를 받지 않습니다");
+            ensure!(args == json!({}), "Model tools take no arguments");
             if name == "models_download" {
                 self.engine = None;
                 self.assets.install(control)?;
@@ -253,9 +253,9 @@ impl Worker {
             _ => bail!("ocr requires path, ocr_batch requires paths"),
         };
         for p in &inputs {
-            ensure!(!p.as_os_str().is_empty(), "빈 경로는 사용할 수 없습니다");
+            ensure!(!p.as_os_str().is_empty(), "Paths must not be empty");
             allow(p, &self.roots)?;
-            ensure!(!single || !p.is_dir(), "폴더는 ocr_batch를 사용하세요");
+            ensure!(!single || !p.is_dir(), "Use ocr_batch for folders");
         }
         let files = batch::collect(&inputs, args.recursive)?;
         for p in &files {
@@ -263,7 +263,7 @@ impl Worker {
         }
         let mut formats = args.formats;
         if let Some(dir) = &args.output_dir {
-            ensure!(!dir.as_os_str().is_empty(), "출력 경로가 비어 있습니다");
+            ensure!(!dir.as_os_str().is_empty(), "Output path is empty");
             allow(dir, &self.roots)?;
             if formats.is_empty() {
                 formats.push(Format::Md);
@@ -281,7 +281,7 @@ impl Worker {
             dpi: args.dpi.unwrap_or(defaults.dpi),
             max_tokens: args.max_tokens.unwrap_or(defaults.max_tokens),
         };
-        ensure!((72..=600).contains(&options.dpi), "DPI 범위는 72–600입니다");
+        ensure!((72..=600).contains(&options.dpi), "DPI must be between 72 and 600");
         let key = options.device;
         if self
             .engine
@@ -303,7 +303,7 @@ impl Worker {
             control.check()?;
             control.status(format!("{}/{} · {}", i + 1, jobs.len(), job.path.display()));
             let mut run = || {
-                ensure!(supported(&job.path), "지원하지 않는 파일 형식");
+                ensure!(supported(&job.path), "Unsupported file type");
                 job.run(engine, &options, control, |_| {})
             };
             match run() {

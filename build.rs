@@ -10,6 +10,7 @@ use std::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=app.png");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     if std::env::var("CARGO_CFG_TARGET_OS")? != "windows" {
         return Ok(());
     }
@@ -29,6 +30,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let ico = out.join("ocr-rs.ico");
     IcoEncoder::new(File::create(&ico)?).encode_images(&frames)?;
+    // Windows file properties (Details tab) mirror the Cargo package version.
+    let version = env!("CARGO_PKG_VERSION");
+    let mut numbers = [0u32; 4];
+    for (slot, part) in numbers.iter_mut().zip(version.split(['.', '-', '+'])) {
+        *slot = part.parse().unwrap_or(0);
+    }
+    let [major, minor, patch, build] = numbers;
+    let packed = format!("{major},{minor},{patch},{build}");
     // The Windows GPUI backend loads the class icon from RT_GROUP_ICON #1.
     let rc = out.join("ocr-rs.rc");
     fs::write(
@@ -37,8 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             r#"#pragma code_page(65001)
 1 ICON "{}"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {packed}
+PRODUCTVERSION {packed}
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -48,8 +57,8 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "ocr-rs"
    VALUE "ProductName", "ocr-rs"
-   VALUE "FileVersion", "{}"
-   VALUE "ProductVersion", "{}"
+   VALUE "FileVersion", "{version}"
+   VALUE "ProductVersion", "{version}"
   END
  END
  BLOCK "VarFileInfo"
@@ -58,9 +67,7 @@ BEGIN
  END
 END
 "#,
-            ico.display().to_string().replace('\\', "/"),
-            env!("CARGO_PKG_VERSION"),
-            env!("CARGO_PKG_VERSION")
+            ico.display().to_string().replace('\\', "/")
         ),
     )?;
     embed_resource::compile_for(&rc, ["ocr-rs", "ocr-rs-cli"], embed_resource::NONE)
