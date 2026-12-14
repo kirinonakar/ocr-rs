@@ -20,6 +20,9 @@ use std::{
     sync::{Arc, mpsc},
 };
 
+pub const GITHUB: &str = "https://github.com/kirinonakar/ocr-rs";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boxes {
     Off,
@@ -50,6 +53,7 @@ pub enum Menu {
     Region,
     Fonts,
     Recent,
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +67,7 @@ pub enum Action {
     CloseAll,
     Toggle(Menu),
     Dismiss,
+    Github,
     Mode(Mode),
     Device(Device),
     Dpi(u32),
@@ -760,6 +765,10 @@ impl Workspace {
         let busy = self.busy.is_some();
         match action {
             Dismiss => {}
+            Github => {
+                cx.open_url(GITHUB);
+                self.menu = Some(Menu::About);
+            }
             Font(index) => {
                 self.options.font = index.and_then(|i| self.fonts.get(i).cloned());
                 if let Err(e) = self.options.save(&self.config_dir) {

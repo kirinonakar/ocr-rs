@@ -4,7 +4,7 @@ use super::{
     state::*,
     view::{HEAD, SPLIT, TOOLBAR, device_name, mode_name},
 };
-use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, Div, FontWeight, Stateful, div, img, prelude::*, px, rgb, rgba};
 use ocr_rs::locale::Language;
 use ocr_rs::locale::tr;
 use ocr_rs::message;
@@ -74,7 +74,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = self.ui.theme.palette();
-        let modal = matches!(which, Menu::Models | Menu::Batch);
+        let modal = matches!(which, Menu::Models | Menu::Batch | Menu::About);
         let base = col()
             .id("popover")
             .absolute()
@@ -467,6 +467,80 @@ impl Workspace {
                         cx,
                     )
                     .w_full(),
+                ),
+            Menu::About => base
+                .w(px(372.))
+                .left(px((w - 372.) / 2.))
+                .top(px((h - 326.) / 2.))
+                .p(px(22.))
+                .gap(px(12.))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(title(pal, tr("정보", "About")))
+                        .child(spacer())
+                        .child(square(
+                            pal,
+                            "dismiss",
+                            Action::Dismiss,
+                            Icon::Close,
+                            true,
+                            cx,
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(px(13.))
+                        .child(img(self.logo.clone()).size(px(46.)))
+                        .child(
+                            col()
+                                .gap(px(2.))
+                                .child(
+                                    label("ocr-rs", 20., pal.ink)
+                                        .font_family("Segoe UI")
+                                        .font_weight(FontWeight::BOLD),
+                                )
+                                .child(label(
+                                    message!("버전 {}", "Version {}", VERSION),
+                                    13.,
+                                    pal.secondary,
+                                )),
+                        ),
+                )
+                .child(
+                    label(
+                        tr(
+                            "PDF와 이미지를 이 PC에서 인식하는 로컬 문서 OCR 도구입니다.",
+                            "Local document OCR for PDFs and images. Everything runs on this PC.",
+                        ),
+                        13.,
+                        pal.secondary,
+                    )
+                    .line_height(px(20.)),
+                )
+                .child(
+                    press("github", Action::Github, true, cx)
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(7.))
+                        .bg(rgb(pal.pale))
+                        .hover(move |d| d.bg(rgb(pal.hover)))
+                        .child(icon(Icon::Link, 15., pal.accent))
+                        .child(label(GITHUB, 13., pal.accent).min_w(px(0.)).truncate()),
+                )
+                .child(
+                    button(
+                        pal,
+                        Action::Dismiss,
+                        None,
+                        tr("닫기", "Close"),
+                        Style::Outline,
+                        true,
+                        cx,
+                    )
+                    .w_full()
+                    .h(px(37.)),
                 ),
             Menu::Models => {
                 let mut content = base

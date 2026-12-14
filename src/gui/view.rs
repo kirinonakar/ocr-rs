@@ -62,9 +62,11 @@ impl Workspace {
             .border_b_1()
             .border_color(rgb(pal.divider))
             .child(
-                row()
+                press("about", Action::Toggle(Menu::About), true, cx)
                     .gap(px(9.))
                     .pr(px(12.))
+                    .rounded(px(7.))
+                    .hover(move |d| d.bg(rgb(pal.pale)))
                     .child(img(self.logo.clone()).size(px(33.)))
                     .child(
                         label("ocr-rs", 21., pal.ink)
