@@ -113,17 +113,16 @@ impl Workspace {
                 .child(label(name, 12., color).font_weight(FontWeight::SEMIBOLD))
                 .child(spacer())
                 .child(
-                    button(
+                    square(
                         pal,
+                        "edit-block",
                         Action::EditBlock(i),
-                        None,
-                        tr("편집", "Edit"),
-                        Style::Quiet,
+                        Icon::Pen,
                         self.busy.is_none(),
                         cx,
                     )
-                    .h(px(24.))
-                    .px(px(7.)),
+                    .aria_label(tr("편집", "Edit"))
+                    .size(px(23.)),
                 )
                 .child(
                     square(

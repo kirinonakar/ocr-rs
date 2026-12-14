@@ -83,7 +83,11 @@ impl Glyphs {
     }
 
     pub fn restore(&self, page: &mut Page) {
-        if !self.0.iter().any(|(_, c)| enclosed(*c)) {
+        if !self
+            .0
+            .iter()
+            .any(|(_, c)| enclosed(*c) || matches!(c, '(' | '（' | '㈎'..='㈛'))
+        {
             return;
         }
         for block in &mut page.blocks {
@@ -104,13 +108,18 @@ impl Glyphs {
                         p.x >= l as f64 && p.x < r as f64 && p.y >= t as f64 && p.y < b as f64
                     })
                     .collect();
-                if !glyphs.iter().any(|(_, c)| enclosed(*c)) {
+                let has_symbol = glyphs.iter().any(|(_, c)| enclosed(*c));
+                let short_label = line.text.chars().count() <= 5 && glyphs.len() <= 6;
+                if !has_symbol && !short_label {
                     continue;
                 }
                 glyphs.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
                 glyphs.dedup_by(|a, b| a == b);
                 let native: Vec<_> = glyphs.iter().map(|g| g.1).collect();
-                if let Some(text) = restore_symbols(&line.text, &native) {
+                if short_label && korean_label(&native) {
+                    line.text = native.iter().collect();
+                    changed = true;
+                } else if has_symbol && let Some(text) = restore_symbols(&line.text, &native) {
                     line.text = text;
                     changed = true;
                 }
@@ -120,6 +129,23 @@ impl Glyphs {
             }
         }
     }
+}
+
+// Use only the actual PDF glyphs at a short section label. A number
+// or Han character in parentheses elsewhere must remain unchanged.
+fn korean_label(chars: &[char]) -> bool {
+    matches!(
+        chars,
+        ['(', '가'..='힣', ')'] | ['（', '가'..='힣', '）'] | ['㈎'..='㈛']
+    )
+}
+
+#[test]
+fn distinguishes_korean_section_labels() {
+    assert!(korean_label(&['(', '가', ')']));
+    assert!(korean_label(&['(', '나', ')']));
+    assert!(!korean_label(&['(', '4', ')']));
+    assert!(!korean_label(&['(', '人', ')']));
 }
 
 // Backtrack the edit alignment, accepting substitutions/omissions only

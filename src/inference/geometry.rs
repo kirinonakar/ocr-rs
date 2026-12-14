@@ -200,7 +200,14 @@ pub(super) fn align_rows(im: &RgbImage, block: &mut crate::Block) -> bool {
     }
     let q = block.quad;
     let (w, h) = q.dimensions();
-    if w < 40. || h < 16. || (q.0[0][1] - q.0[1][1]).abs() > 3. || q.0[1][0] <= q.0[0][0] {
+    // Layout corners can drift by several pixels over a wide paragraph.
+    // Allow that uncertainty relative to line spacing, provided the ink
+    // still separates into one independent band per recognized line.
+    let tolerance = (h / n as f32 * 0.25).min(w * 0.02).max(3.);
+    let tilt = (q.0[0][1] - q.0[1][1])
+        .abs()
+        .max((q.0[3][1] - q.0[2][1]).abs());
+    if w < 40. || h < 16. || tilt > tolerance || q.0[1][0] <= q.0[0][0] {
         return false;
     }
     let [l, t, r, b] = q.clamp(im.width() as f32, im.height() as f32).bounds();
@@ -381,6 +388,20 @@ mod tests {
         }
         block.lines.pop();
         assert!(!align_rows(&image, &mut block));
+    }
+
+    #[test]
+    fn small_corner_errors_do_not_disable_paragraph_alignment() {
+        let (image, mut block) = paragraph(17);
+        let image = image::imageops::resize(&image, 560, 680, image::imageops::FilterType::Nearest);
+        block.quad = Quad([[0., 0.], [556., 4.], [560., 680.], [4., 676.]]);
+        for (i, line) in block.lines.iter_mut().enumerate() {
+            line.quad = Quad::rect(40., 8. + i as f32 * 36., 480., 24.);
+        }
+        assert!(align_rows(&image, &mut block));
+        for (i, line) in block.lines.iter().enumerate() {
+            assert_eq!(line.quad.point(0.5, 0.5)[1], 20. + i as f32 * 40.);
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub enum Icon {
     Scan,
     Download,
     Boxes,
+    Pen,
     Copy,
     Save,
     Down,
@@ -106,6 +107,9 @@ pub fn icon(which: Icon, size: f32, color: u32) -> Svg {
         }
         Download => "M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3",
         Boxes => "M3 3h4v4H3zM17 3h4v4h-4zM3 17h4v4H3zM17 17h4v4h-4zM7 5h10m2 2v10m-2 2H7m-2-2V7",
+        Pen => {
+            "M3 21l1.2-5.2L16.7 3.3a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3L8.2 19.8 3 21ZM14.5 5.5l4 4M4.2 15.8l4 4"
+        }
         Copy => {
             "M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"
         }

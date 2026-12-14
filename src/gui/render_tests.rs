@@ -418,6 +418,17 @@ fn cancel_resume_and_vertical_layout() -> Result<()> {
     })?;
     render(&mut cx, handle, "exam-md")?;
     handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::View(Tab::Html), w, cx);
+        s.act(Action::Page(1), w, cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, _, _| {
+        assert_eq!(s.page().unwrap().number, 2);
+        s.zoom = 75;
+        s.preview_scroll.set_offset(point(px(-90.), px(-325.)));
+    })?;
+    render(&mut cx, handle, "exam-second-page")?;
+    handle.update(&mut cx, |s, w, cx| {
         s.act(Action::CloseAll, w, cx);
         s.act(Action::View(Tab::Html), w, cx);
         s.discover(vec![image], cx);
