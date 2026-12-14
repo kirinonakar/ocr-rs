@@ -2,6 +2,10 @@
 
 A local Windows OCR app built with Rust and GPUI. It combines [PP-DocLayoutV4](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) and [PP-OCRv6 medium detection](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx) with [PaddleOCR-VL 1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF) to recognize multilingual documents, including Korean text, vertical Japanese, mathematical expressions, tables and charts.
 
+[Download for Windows](https://github.com/kirinonakar/ocr-rs/releases/latest)
+
+![screenshot](screenshot.png)
+
 The desktop app, CLI and MCP server share the same inference and export code. Inference runs on this computer without Python or a separate model server. The first model download requires an internet connection.
 
 ## Build on Windows x64
