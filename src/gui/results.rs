@@ -58,7 +58,6 @@ pub(super) fn result_body(pal: Palette, block: &Block) -> Div {
             .font_weight(FontWeight::BOLD)
             .line_height(px(27.)),
         "display_formula" | "inline_formula" => label(&block.text, 15., pal.formula)
-            .font_family("Consolas")
             .rounded(px(6.))
             .bg(rgb(pal.formula_bg))
             .p(px(12.)),
@@ -77,6 +76,7 @@ impl Workspace {
         if self.tab == Tab::Markdown {
             return col()
                 .id("markdown")
+                .font(self.output_font())
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -92,6 +92,7 @@ impl Workspace {
         }
         let mut body = col()
             .id("results")
+            .font(self.output_font())
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -111,6 +112,19 @@ impl Workspace {
                 .child(icon(symbol, 14., color))
                 .child(label(name, 12., color).font_weight(FontWeight::SEMIBOLD))
                 .child(spacer())
+                .child(
+                    button(
+                        pal,
+                        Action::EditBlock(i),
+                        None,
+                        tr("편집", "Edit"),
+                        Style::Quiet,
+                        self.busy.is_none(),
+                        cx,
+                    )
+                    .h(px(24.))
+                    .px(px(7.)),
+                )
                 .child(
                     square(
                         pal,

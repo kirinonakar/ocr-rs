@@ -32,11 +32,12 @@ pub struct ModelParams {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ContextParams {
     pub n_ctx: u32,
     pub n_batch: u32,
     pub n_ubatch: u32,
-    n_seq_max: u32,
+    pub n_seq_max: u32,
     n_rs_seq: u32,
     n_outputs_max: u32,
     n_outputs_max_per_seq: u32,
@@ -150,6 +151,7 @@ bindings! {
         llama_free(Ptr);
         llama_get_memory(Ptr) -> Ptr;
         llama_memory_clear(Ptr,bool);
+        llama_memory_seq_rm(Ptr,i32,i32,i32) -> bool;
         llama_vocab_is_eog(Ptr,i32) -> bool;
         llama_token_to_piece(Ptr,i32,*mut c_char,i32,i32,bool) -> i32;
         llama_sampler_init_greedy() -> Ptr;

@@ -1,11 +1,13 @@
 mod chart;
+mod circles;
 mod correction;
+mod detector;
 mod engine;
 mod ffi;
 mod geometry;
 mod layout;
 mod order;
-mod refine;
+pub(crate) mod refine;
 mod structure;
 pub use engine::Engine;
 mod vl;

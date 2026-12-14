@@ -21,6 +21,7 @@ struct Span {
 impl Span {
     fn paint(
         &self,
+        mut face: gpui::Font,
         origin: gpui::Point<gpui::Pixels>,
         sx: f32,
         sy: f32,
@@ -33,7 +34,7 @@ impl Span {
         if width < 0.5 || height < 0.5 || self.text.is_empty() {
             return;
         }
-        let mut face = document_font();
+
         if self.bold {
             face.weight = FontWeight::BOLD;
         }
@@ -241,7 +242,7 @@ impl Workspace {
                             paper = paper.child(rect(line.quad, sx, sy).bg(rgb(0xffffff)));
                         }
                         if !math_line(&mut paper, line, false, sx, sy) {
-                            spans_for(line, cell.row == 0, &mut spans);
+                            spans_for(line, cell.row == 0 && grid.cells.len() > 1, &mut spans);
                         }
                     }
                 }
@@ -254,13 +255,14 @@ impl Workspace {
                 }
             }
         }
+        let face = self.output_font();
         paper = paper
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
                         for span in spans {
-                            span.paint(bounds.origin, sx, sy, window, cx);
+                            span.paint(face.clone(), bounds.origin, sx, sy, window, cx);
                         }
                     },
                 )

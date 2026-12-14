@@ -23,6 +23,9 @@ pub struct Ocr {
     /// PDF 렌더링 해상도
     #[arg(long, default_value_t=DEFAULT_DPI,value_parser=clap::value_parser!(u32).range(72..=600))]
     dpi: u32,
+    /// Exclude existing visible PDF text from OCR
+    #[arg(long)]
+    skip_pdf_text: bool,
     /// 페이지 선택. 예: 1,3-5,8-
     #[arg(long)]
     pages: Option<String>,
@@ -102,6 +105,7 @@ impl Ocr {
             device: self.device,
             mode: self.mode,
             dpi: self.dpi,
+            skip_pdf_text: self.skip_pdf_text,
             max_tokens: self.max_tokens,
             pages: self.pages,
         };

@@ -38,13 +38,29 @@ math{font-family:'Cambria Math','STIX Two Math',math}
 </style>"#;
 
 pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> Result<()> {
+    let options = crate::Assets::config_dir()
+        .map(|dir| crate::output_options::OutputOptions::read(&dir))
+        .unwrap_or_default();
+    // CSS escapes keep names from breaking the quoted declaration or style tag.
+    let family = options
+        .family()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                c.to_string()
+            } else {
+                format!("\\{:x} ", c as u32)
+            }
+        })
+        .collect::<String>();
+    let css = CSS.replace("'Segoe UI'", &format!("'{family}','Segoe UI'"));
     let title = escape(&doc.source.file_name().unwrap_or_default().to_string_lossy());
     let lang = tr("ko", "en");
     let digest = STANDARD.encode(Sha256::digest(FIT.as_bytes()));
     let mut fit = false;
     write!(
         out,
-        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'sha256-{digest}'"><title>{title} · ocr-rs</title>{CSS}</head><body><main>"#
+        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'sha256-{digest}'"><title>{title} · ocr-rs</title>{css}</head><body><main>"#
     )?;
     let math = LatexToMathML::new(MathCoreConfig::default(), vec![]).ok();
     for page in &doc.pages {
@@ -236,7 +252,11 @@ fn write_table(
             (pair[1] - pair[0]) * 100.
         )?;
         while let Some(c) = cells.next_if(|c| c.row == row) {
-            let tag = if row == 0 { "th" } else { "td" };
+            let tag = if row == 0 && grid.cells.len() > 1 {
+                "th"
+            } else {
+                "td"
+            };
             write!(out, "<{tag}")?;
             if c.rowspan > 1 {
                 write!(out, " rowspan=\"{}\"", c.rowspan)?;

@@ -109,7 +109,6 @@ pub fn equation(tex: &str, width: f32, pal: Palette, display: bool) -> Div {
         return body;
     }
     label(tex, 14., pal.formula)
-        .font_family("Consolas")
         .bg(rgb(pal.formula_bg))
         .p(px(4.))
 }
@@ -163,12 +162,7 @@ impl Runs {
                 .text_color(rgb(pal.ink))
                 .min_w(px(0.))
                 .when(heading > 0, |d| d.font_weight(FontWeight::BOLD))
-                .when(code, |d| {
-                    d.bg(rgb(pal.pale))
-                        .font_family("Consolas")
-                        .p(px(9.))
-                        .rounded(px(6.))
-                })
+                .when(code, |d| d.bg(rgb(pal.pale)).p(px(9.)).rounded(px(6.)))
                 .when(quote, |d| {
                     d.pl(px(12.))
                         .border_l(px(3.))

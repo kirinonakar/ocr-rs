@@ -83,6 +83,10 @@ pub(super) struct Layout(Session);
 
 impl Layout {
     pub fn new(assets: &Assets) -> Result<Self> {
+        Ok(Self(Self::session(assets, LAYOUT)?))
+    }
+
+    pub(super) fn session(assets: &Assets, name: &str) -> Result<Session> {
         // ort permits exactly one environment to be built per process.
         static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
         let env = ENV
@@ -100,7 +104,7 @@ impl Layout {
         let mut builder = Session::builder(env)?
             .with_intra_threads(threads)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Self(builder.commit_from_file(assets.root.join(LAYOUT))?))
+        Ok(builder.commit_from_file(assets.root.join(name))?)
     }
 
     pub fn detect(&mut self, image: &RgbImage) -> Result<Vec<Region>> {

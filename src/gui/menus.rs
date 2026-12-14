@@ -93,7 +93,7 @@ impl Workspace {
             Menu::Interface => base
                 .right(px(168.))
                 .top(top)
-                .w(px(264.))
+                .w(px(296.))
                 .child(group(pal, tr("표시 언어", "Language")))
                 .child(item(
                     pal,
@@ -128,6 +128,23 @@ impl Workspace {
                     self.ui.theme == Theme::Dark,
                     cx,
                 ))
+                .child(item(
+                    pal,
+                    Action::Toggle(Menu::Fonts),
+                    &format!("{} · {}", tr("글꼴", "Font"), self.output_font().family),
+                    Icon::Text,
+                    false,
+                    cx,
+                ))
+                .child(group(pal, tr("PDF 인식", "PDF recognition")))
+                .child(item(
+                    pal,
+                    Action::SkipPdfText,
+                    tr("PDF 기존 텍스트 제외", "Skip existing PDF text"),
+                    Icon::Doc,
+                    self.settings.skip_pdf_text,
+                    cx,
+                ))
                 .child(group(pal, tr("MCP 기본 설정", "MCP configuration")))
                 .child(item(
                     pal,
@@ -144,15 +161,92 @@ impl Workspace {
                     Icon::Copy,
                     false,
                     cx,
-                ))
+                )),
+            Menu::Fonts => base
+                .right(px(168.))
+                .top(top)
+                .w(px(320.))
+                .child(group(pal, tr("결과 및 HTML 글꼴", "Result and HTML font")))
                 .child(item(
                     pal,
-                    Action::Toggle(Menu::Models),
-                    tr("모델 폴더 관리", "Model folder"),
-                    Icon::Folder,
-                    false,
+                    Action::Font(None),
+                    tr(
+                        "자동 · Noto Sans CJK JP 우선",
+                        "Auto · prefer Noto Sans CJK JP",
+                    ),
+                    Icon::Text,
+                    self.options.font.is_none(),
                     cx,
-                )),
+                ))
+                .child(
+                    col()
+                        .id("font-list")
+                        .max_h(px(h - 205.))
+                        .overflow_y_scroll()
+                        .children(self.fonts.iter().enumerate().map(|(i, f)| {
+                            item(
+                                pal,
+                                Action::Font(Some(i)),
+                                f,
+                                Icon::Text,
+                                self.options.font.as_ref() == Some(f),
+                                cx,
+                            )
+                        })),
+                ),
+            Menu::Recent => base
+                .left(px(140.))
+                .top(top)
+                .w(px(410.))
+                .child(group(pal, tr("최근 파일", "Recent files")))
+                .when(self.options.recent.is_empty(), |p| {
+                    p.child(
+                        label(
+                            tr("최근 파일이 없습니다", "No recent files"),
+                            13.,
+                            pal.muted,
+                        )
+                        .p(px(12.)),
+                    )
+                })
+                .child(
+                    col()
+                        .id("recent-list")
+                        .max_h(px(h - 205.))
+                        .overflow_y_scroll()
+                        .children(self.options.recent.iter().enumerate().map(|(i, p)| {
+                            press(("recent", i), Action::Recent(i), true, cx)
+                                .flex_col()
+                                .items_start()
+                                .p(px(7.))
+                                .rounded(px(6.))
+                                .hover(move |d| d.bg(rgb(pal.hover)))
+                                .child(
+                                    label(
+                                        p.file_name().unwrap_or_default().to_string_lossy(),
+                                        13.,
+                                        pal.ink,
+                                    )
+                                    .w_full()
+                                    .truncate(),
+                                )
+                                .child(
+                                    label(p.display().to_string(), 11., pal.muted)
+                                        .w_full()
+                                        .truncate(),
+                                )
+                        })),
+                )
+                .when(!self.options.recent.is_empty(), |p| {
+                    p.child(item(
+                        pal,
+                        Action::ClearRecent,
+                        tr("목록 지우기", "Clear recent files"),
+                        Icon::Close,
+                        false,
+                        cx,
+                    ))
+                }),
             Menu::Region => base
                 .left(px(135.))
                 .bottom(px(110.))
@@ -349,8 +443,12 @@ impl Workspace {
                             )),
                     )
                     .child(
-                        label("PaddleOCR-VL 1.8  ·  PP-DocLayoutV4", 16., pal.ink)
-                            .font_weight(FontWeight::SEMIBOLD),
+                        label(
+                            "PaddleOCR-VL 1.8  ·  PP-DocLayoutV4  ·  PP-OCRv6",
+                            16.,
+                            pal.ink,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD),
                     );
                 for file in self.assets.status() {
                     content = content.child(
@@ -371,7 +469,7 @@ impl Workspace {
                         .child(button(pal,Action::RevealFolder,Some(Icon::Folder),tr("모델 폴더 열기","Open model folder"),Style::Outline,true,cx).flex_1()))
                     .when(self.model_error.is_some(),|d|d.child(button(pal,Action::Reload,Some(Icon::Cpu),tr("모델 다시 로드","Reload models"),Style::Danger,self.busy.is_none(),cx)))
                     .child(label(tr("다운로드한 파일의 SHA-256을 검사합니다. 문서는 이 PC에서 처리합니다.", "Downloads are verified with SHA-256. All document processing stays on this PC."),12.,pal.secondary).line_height(px(20.)))
-                    .child(button(pal,Action::Install,Some(Icon::Download),if self.ready{tr("검증 및 복구", "Verify and repair")}else{tr("다운로드  ·  약 2.1 GB", "Download  ·  ~2.1 GB")},Style::Solid,self.busy.is_none(),cx).mt(px(6.)).w_full().h(px(39.)))
+                    .child(button(pal,Action::Install,Some(Icon::Download),if self.ready{tr("검증 및 복구", "Verify and repair")}else{tr("다운로드  ·  약 2.2 GB", "Download  ·  ~2.2 GB")},Style::Solid,self.busy.is_none(),cx).mt(px(6.)).w_full().h(px(39.)))
             }
             Menu::Batch => {
                 let reuse = self.can_save_all();

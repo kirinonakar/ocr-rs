@@ -83,6 +83,17 @@ impl Workspace {
                 idle,
                 cx,
             ))
+            .child(
+                square(
+                    pal,
+                    "recent-files",
+                    Action::Toggle(Menu::Recent),
+                    Icon::Down,
+                    idle,
+                    cx,
+                )
+                .ml(px(-8.)),
+            )
             .child(button(
                 pal,
                 Action::Folder,
@@ -330,9 +341,13 @@ impl Workspace {
             .child(label(tr("로컬 처리", "On device"), 12., pal.muted).flex_none())
             .child(separator(pal))
             .child(
-                label("PaddleOCR-VL 1.8  ·  PP-DocLayoutV4", 12., pal.muted)
-                    .font_family("Segoe UI")
-                    .flex_none(),
+                label(
+                    "PaddleOCR-VL 1.8  ·  PP-DocLayoutV4  ·  PP-OCRv6",
+                    12.,
+                    pal.muted,
+                )
+                .font_family("Segoe UI")
+                .flex_none(),
             )
     }
 }

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod components;
+mod editor;
 mod interaction;
 mod menus;
 mod positioned;

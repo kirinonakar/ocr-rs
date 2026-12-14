@@ -79,7 +79,13 @@ impl Line {
         use unicode_width::UnicodeWidthChar;
         let (w, h) = self.quad.dimensions();
         let vertical = h > w * 1.65;
-        let width = |ch: char| ch.width().unwrap_or(1) as f32;
+        let width = |ch: char| {
+            if matches!(ch,'①'..='⓿'|'㉠'..='㉿') {
+                2.
+            } else {
+                ch.width().unwrap_or(1) as f32
+            }
+        };
         let total = self.text.chars().map(width).sum::<f32>().max(1.);
         let mut cursor = 0.;
         self.text.char_indices().map(move |(idx, c)| {

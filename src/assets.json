@@ -1,5 +1,11 @@
 [
   {
+    "name": "PP-OCRv6_medium_det.onnx",
+    "size": 62032837,
+    "sha256": "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1",
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx"
+  },
+  {
     "name": "PP-DocLayoutV4.onnx",
     "size": 136864450,
     "sha256": "88729081d05408c7435a0c8766dc62f03d655767cca220bae00742e7a0cdf49a",

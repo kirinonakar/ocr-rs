@@ -36,6 +36,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!(
             r#"#pragma code_page(65001)
 1 ICON "{}"
+103 DIALOGEX 0, 0, 382, 231
+STYLE 0x80C808C0
+CAPTION "ocr-rs"
+FONT 10, "Malgun Gothic"
+BEGIN
+ EDITTEXT 101, 9, 9, 364, 187, 0x50A110C4
+ DEFPUSHBUTTON "Apply", 1, 242, 203, 62, 19
+ PUSHBUTTON "Cancel", 2, 311, 203, 62, 19
+END
 1 VERSIONINFO
 FILEVERSION 0,1,0,0
 PRODUCTVERSION 0,1,0,0

@@ -49,6 +49,7 @@ pub struct Recognizer {
     ctx: Handle,
     model: Handle,
     pub backend: String,
+    pub slots: usize,
 }
 
 pub struct Generation {
@@ -118,18 +119,27 @@ impl Recognizer {
             )?;
             control.check()?;
             let mut cp = (api.llama_context_default_params)();
-            cp.n_ctx = CTX;
+            let mut slots = if on_gpu && spotting && std::env::var_os("OCR_RS_SERIAL").is_none() {
+                4
+            } else {
+                1
+            };
+            cp.n_ctx = CTX * slots;
+            cp.n_seq_max = slots;
             cp.n_batch = BATCH;
             cp.n_ubatch = BATCH;
             cp.n_threads = threads;
             cp.n_threads_batch = threads;
             cp.offload_kqv = on_gpu;
             cp.op_offload = on_gpu;
-            let ctx = Handle::new(
-                (api.llama_init_from_model)(model.0, cp),
-                api.llama_free,
-                "decoder",
-            )?;
+            let mut raw = (api.llama_init_from_model)(model.0, cp);
+            if raw.is_null() && slots > 1 {
+                slots = 1;
+                cp.n_ctx = CTX;
+                cp.n_seq_max = 1;
+                raw = (api.llama_init_from_model)(model.0, cp);
+            }
+            let ctx = Handle::new(raw, api.llama_free, "decoder")?;
             let mut vp = (api.mtmd_context_params_default)();
             vp.use_gpu = on_gpu;
             vp.device = gpu;
@@ -150,6 +160,7 @@ impl Recognizer {
                 ctx,
                 model,
                 backend,
+                slots: slots as usize,
             })
         }
     }
@@ -162,6 +173,12 @@ impl Recognizer {
         control: &Control,
     ) -> Result<Generation> {
         control.check()?;
+        Ok(self
+            .generate_many(&[(rgb, mode)], max_tokens, control)?
+            .remove(0))
+    }
+
+    fn prefill(&mut self, rgb: &RgbImage, mode: Mode, seq: i32) -> Result<(i32, usize)> {
         let (width, height) = rgb.dimensions();
         ensure!(
             width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 100_000_000,
@@ -180,7 +197,7 @@ impl Recognizer {
                 !memory.is_null() && !vocab.is_null(),
                 tr("잘못된 모델 상태", "Invalid model state")
             );
-            (api.llama_memory_clear)(memory, true);
+
             let bitmap = Handle::new(
                 (api.mtmd_bitmap_init)(width, height, rgb.as_ptr()),
                 api.mtmd_bitmap_free,
@@ -225,7 +242,7 @@ impl Recognizer {
                 ctx,
                 chunks.0,
                 0,
-                0,
+                seq,
                 BATCH as i32,
                 true,
                 &mut pos,
@@ -237,6 +254,40 @@ impl Recognizer {
                     "Image encoding failed ({code})"
                 )
             );
+
+            Ok((pos, used))
+        }
+    }
+
+    /// One independent KV sequence per active region. Read every logit
+    /// before the next prefill overwrites it, then refill finished slots.
+    pub(super) fn generate_many(
+        &mut self,
+        inputs: &[(&RgbImage, Mode)],
+        max_tokens: usize,
+        control: &Control,
+    ) -> Result<Vec<Generation>> {
+        #[derive(Default)]
+        struct State {
+            bytes: Vec<u8>,
+            ids: Vec<i32>,
+            pos: i32,
+            limit: usize,
+            warning: Option<String>,
+        }
+        let api = self.api;
+        let ctx = self.ctx.0;
+        let mut states: Vec<_> = inputs.iter().map(|_| State::default()).collect();
+        let mut active = vec![None::<(usize, i32)>; self.slots.min(inputs.len())];
+        let mut next = 0;
+        let mut piece = vec![0u8; 512];
+        // SAFETY: exclusive access to the context, each active slot owns
+        // one sequence. Greedy sampling has no cross-token penalty state.
+        unsafe {
+            let memory = (api.llama_get_memory)(ctx);
+            let vocab = (api.llama_model_get_vocab)(self.model.0);
+            ensure!(!memory.is_null() && !vocab.is_null(), "Invalid model state");
+            (api.llama_memory_clear)(memory, false);
             let sampler = Handle::new(
                 (api.llama_sampler_init_greedy)(),
                 api.llama_sampler_free,
@@ -247,86 +298,113 @@ impl Recognizer {
                 api.llama_batch_ext_free,
                 "batch",
             )?;
-            let mut output = Vec::<u8>::new();
-            let mut ids = Vec::new();
-            let mut piece = vec![0u8; 512];
-            let mut warning = Some(
-                tr(
-                    "출력 토큰 한도에 도달했습니다",
-                    "Output token limit reached",
-                )
-                .to_owned(),
-            );
-            for _ in 0..max_tokens.min(CTX as usize - used) {
+            loop {
                 control.check()?;
-                let id = (api.llama_sampler_sample)(sampler.0, ctx, -1);
-                ensure!(id >= 0, tr("토큰 생성 실패", "Token generation failed"));
-                if (api.llama_vocab_is_eog)(vocab, id) {
-                    warning = None;
-                    break;
+                for (_, value) in active.iter_mut().flatten() {
+                    *value = (api.llama_sampler_sample)(sampler.0, ctx, *value);
                 }
-                ids.push(id);
-                if stuck(&ids) {
-                    warning = Some(
-                        tr(
-                            "동일한 내용이 반복되어 인식을 중단했습니다",
-                            "Repetition detected. Recognition stopped for this region.",
-                        )
-                        .to_owned(),
-                    );
-                    break;
-                }
-                let mut n = (api.llama_token_to_piece)(
-                    vocab,
-                    id,
-                    piece.as_mut_ptr().cast(),
-                    piece.len() as i32,
-                    0,
-                    true,
-                );
-                if n < 0 {
-                    ensure!(
-                        n >= -1024 * 1024,
-                        tr("비정상 토큰 길이", "Invalid token length")
-                    );
-                    piece.resize((-n) as usize, 0);
-                    n = (api.llama_token_to_piece)(
-                        vocab,
-                        id,
-                        piece.as_mut_ptr().cast(),
-                        piece.len() as i32,
-                        0,
-                        true,
-                    );
-                }
-                output.extend_from_slice(
-                    piece
-                        .get(..n as usize)
-                        .context(tr("토큰 변환 실패", "Token conversion failed"))?,
-                );
                 (api.llama_batch_ext_clear)(batch.0);
-                let index = (api.llama_batch_ext_add_token)(batch.0, 0, id);
-                ensure!(
-                    index == 0
-                        && (api.llama_batch_ext_set_pos)(batch.0, index, &pos)
-                        && (api.llama_batch_ext_set_output_logits)(batch.0, index, true),
-                    tr("토큰 배치 오류", "Invalid token batch")
-                );
+                let mut count = 0;
+                for (seq, slot) in active.iter_mut().enumerate() {
+                    let seq = seq as i32;
+                    loop {
+                        if slot.is_none() && next < inputs.len() {
+                            control.check()?;
+                            ensure!(
+                                (api.llama_memory_seq_rm)(memory, seq, -1, -1),
+                                "Cannot clear OCR sequence"
+                            );
+                            let (rgb, mode) = inputs[next];
+                            let (pos, used) = self.prefill(rgb, mode, seq)?;
+                            states[next].pos = pos;
+                            states[next].limit = max_tokens.min(CTX as usize - used);
+                            *slot = Some((next, (api.llama_sampler_sample)(sampler.0, ctx, -1)));
+                            next += 1;
+                        }
+                        let Some((i, id)) = slot.take() else { break };
+                        let state = &mut states[i];
+                        ensure!(id >= 0, "Token generation failed");
+                        if (api.llama_vocab_is_eog)(vocab, id) {
+                            continue;
+                        }
+                        state.ids.push(id);
+                        if stuck(&state.ids) {
+                            state.warning = Some(
+                                tr(
+                                    "동일한 내용이 반복되어 인식을 중단했습니다",
+                                    "Repetition detected. Recognition stopped for this region.",
+                                )
+                                .into(),
+                            );
+                            continue;
+                        }
+                        let mut n = (api.llama_token_to_piece)(
+                            vocab,
+                            id,
+                            piece.as_mut_ptr().cast(),
+                            piece.len() as i32,
+                            0,
+                            true,
+                        );
+                        if n < 0 {
+                            ensure!(
+                                n >= -1024 * 1024,
+                                tr("비정상 토큰 길이", "Invalid token length")
+                            );
+                            piece.resize((-n) as usize, 0);
+                            n = (api.llama_token_to_piece)(
+                                vocab,
+                                id,
+                                piece.as_mut_ptr().cast(),
+                                piece.len() as i32,
+                                0,
+                                true,
+                            );
+                        }
+                        state.bytes.extend_from_slice(
+                            piece
+                                .get(..n as usize)
+                                .context(tr("토큰 변환 실패", "Token conversion failed"))?,
+                        );
+
+                        if state.ids.len() >= state.limit {
+                            state.warning = Some(
+                                tr(
+                                    "출력 토큰 한도에 도달했습니다",
+                                    "Output token limit reached",
+                                )
+                                .into(),
+                            );
+                            continue;
+                        }
+                        let index = (api.llama_batch_ext_add_token)(batch.0, seq, id);
+                        let pos = [state.pos, state.pos, state.pos, 0];
+                        ensure!(
+                            index == count
+                                && (api.llama_batch_ext_set_pos)(batch.0, index, pos.as_ptr())
+                                && (api.llama_batch_ext_set_output_logits)(batch.0, index, true),
+                            "Invalid token batch"
+                        );
+                        state.pos += 1;
+                        *slot = Some((i, index));
+                        count += 1;
+                        break;
+                    }
+                }
+                if count == 0 {
+                    break;
+                }
                 let code = (api.llama_process)(ctx, 1, batch.0);
-                ensure!(
-                    code == 0,
-                    message!(
-                        "토큰 디코딩 실패 ({code})",
-                        "Token decoding failed ({code})"
-                    )
-                );
-                pos += 1;
+                ensure!(code == 0, "Token decoding failed ({code})");
             }
-            Ok(Generation {
-                text: String::from_utf8_lossy(&output).trim().to_owned(),
-                warning,
-            })
         }
+        Ok(states
+            .into_iter()
+            .map(|s| Generation {
+                text: String::from_utf8_lossy(&s.bytes).trim().to_owned(),
+                warning: s.warning,
+            })
+            .collect())
     }
 }
 

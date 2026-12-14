@@ -44,6 +44,8 @@ pub enum Menu {
     Files,
     Interface,
     Region,
+    Fonts,
+    Recent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,11 @@ pub enum Action {
     Include(Format),
     Copy,
     CopyBlock(usize),
+    EditBlock(usize),
+    Font(Option<usize>),
+    Recent(usize),
+    ClearRecent,
+    SkipPdfText,
     View(Tab),
     SelectBlock(usize, bool),
     ClearBlock,
@@ -127,6 +134,8 @@ impl Entry {
 
 pub struct Workspace {
     pub ui: Preferences,
+    pub options: ocr_rs::output_options::OutputOptions,
+    pub fonts: Vec<String>,
     pub focus: FocusHandle,
     pub assets: Assets,
     pub ready: bool,
@@ -214,6 +223,11 @@ impl Workspace {
             p.0.swap(0, 2);
         }
         let logo = Arc::new(RenderImage::new(vec![image::Frame::new(logo)]));
+        let options = ocr_rs::output_options::OutputOptions::read(&config_dir);
+        let mut fonts = window.text_system().all_font_names();
+        fonts.retain(|s| !s.starts_with('@'));
+        fonts.sort_unstable_by_key(|s| s.to_lowercase());
+        fonts.dedup();
         let mut state = Self {
             ui,
             ready: assets.ready(),
@@ -224,7 +238,12 @@ impl Workspace {
             selected: 0,
             selected_block: None,
             menu: None,
-            settings: Settings::default(),
+            settings: Settings {
+                skip_pdf_text: options.skip_pdf_text,
+                ..Settings::default()
+            },
+            options,
+            fonts,
             formats: vec![Format::Md, Format::Pdf],
             boxes: Boxes::Lines,
             tab: Tab::Html,
@@ -258,6 +277,17 @@ impl Workspace {
         state
     }
 
+    pub fn output_font(&self) -> gpui::Font {
+        let mut face = super::components::document_font();
+        if let Some(name) = self
+            .fonts
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(self.options.family()))
+        {
+            face.family = name.clone().into();
+        }
+        face
+    }
     pub fn current(&self) -> Option<&Entry> {
         self.entries.get(self.selected)
     }
@@ -327,7 +357,7 @@ impl Workspace {
         self.message = format!("{error:#}");
     }
     pub fn discover(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if !paths.is_empty() {
+        if !self.picking && !paths.is_empty() {
             self.launch(
                 Work::Discover(paths),
                 tr("파일 목록 읽는 중", "Reading files…"),
@@ -383,6 +413,10 @@ impl Workspace {
                 }
             }
             Event::Files(files) => {
+                self.options.remember(&files);
+                if let Err(e) = self.options.save(&self.config_dir) {
+                    self.fail(e);
+                }
                 let mut known: std::collections::HashMap<_, _> = self
                     .entries
                     .iter()
@@ -565,6 +599,40 @@ impl Workspace {
         );
     }
 
+    pub(super) fn edit_block(&mut self, i: usize, text: String) {
+        let Some(mut page) = self.page().cloned() else {
+            return;
+        };
+        let Some(block) = page.blocks.get_mut(i) else {
+            return;
+        };
+        if block.text == text {
+            return;
+        }
+        if text.trim().is_empty() {
+            page.blocks.remove(i);
+        } else if let Err(e) = block.edit(&text) {
+            self.fail(e);
+            return;
+        }
+        self.handle_edit(page);
+    }
+    fn handle_edit(&mut self, page: Page) {
+        let e = &mut self.entries[self.selected];
+        if let Some(doc) = &mut e.doc {
+            let old = std::mem::replace(&mut Arc::make_mut(doc).pages[e.number - 1], page);
+            e.undo = Some((e.number, old));
+            self.selected_block = None;
+            self.interaction.clear_selection();
+            self.error = false;
+            self.message = tr(
+                "영역을 수정했습니다 · Ctrl+Z로 취소",
+                "Block edited · Ctrl+Z to undo",
+            )
+            .into();
+        }
+    }
+
     fn select_block(&mut self, i: usize, from_image: bool) {
         self.selected_block = Some(i);
         if from_image && self.tab != Tab::Html {
@@ -594,6 +662,32 @@ impl Workspace {
         let busy = self.busy.is_some();
         match action {
             Dismiss => {}
+            Font(index) => {
+                self.options.font = index.and_then(|i| self.fonts.get(i).cloned());
+                if let Err(e) = self.options.save(&self.config_dir) {
+                    self.fail(e);
+                }
+                self.menu = Some(Menu::Interface);
+            }
+            SkipPdfText if !busy => {
+                self.settings.skip_pdf_text = !self.settings.skip_pdf_text;
+                self.options.skip_pdf_text = self.settings.skip_pdf_text;
+                if let Err(e) = self.options.save(&self.config_dir) {
+                    self.fail(e);
+                }
+                self.menu = Some(Menu::Interface);
+            }
+            Recent(i) if !busy => {
+                if let Some(p) = self.options.recent.get(i).cloned() {
+                    self.discover(vec![p], cx);
+                }
+            }
+            ClearRecent => {
+                self.options.recent.clear();
+                if let Err(e) = self.options.save(&self.config_dir) {
+                    self.fail(e);
+                }
+            }
             SetLanguage(_) | SetTheme(_) => {
                 if let SetLanguage(language) = action {
                     self.ui.language = language;
@@ -756,6 +850,29 @@ impl Workspace {
             Copy => {
                 if let Err(e) = self.copy(None) {
                     self.fail(e);
+                }
+            }
+            EditBlock(i) if !busy => {
+                if let Some(block) = self.page().and_then(|p| p.blocks.get(i)) {
+                    match super::editor::open(window, &block.text) {
+                        Err(e) => self.fail(e),
+                        Ok(rx) => {
+                            self.picking = true;
+                            cx.spawn(async move |this, cx| {
+                                let result = rx.await.unwrap_or_else(|e| Err(e.into()));
+                                let _ = this.update(cx, |s, cx| {
+                                    s.picking = false;
+                                    match result {
+                                        Ok(Some(text)) => s.edit_block(i, text),
+                                        Ok(None) => {}
+                                        Err(e) => s.fail(e),
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
                 }
             }
             CopyBlock(i) => {

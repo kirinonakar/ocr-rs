@@ -41,7 +41,7 @@ lopdf = { version = "0.48", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 regex = "1"
 raw-window-handle = { version = "0.6", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Globalization","Win32_Graphics_Dwm","Win32_System_LibraryLoader","Win32_UI_WindowsAndMessaging","Win32_UI_HiDpi","Win32_Foundation"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi","Win32_UI_Controls","Win32_Globalization","Win32_Graphics_Dwm","Win32_System_LibraryLoader","Win32_UI_WindowsAndMessaging","Win32_UI_HiDpi","Win32_Foundation"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls", "system-proxy"] }
 rfd = { version = "0.18", default-features = false, optional = true }
 rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io"] }
@@ -51,6 +51,7 @@ sha2 = "0.11"
 same-file = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+ttf-parser = "0.25"
 unicode-width = "0.2"
 walkdir = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

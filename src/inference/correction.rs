@@ -133,7 +133,7 @@ fn replace_fragment(old: &mut Line, selection: Quad, read: &str) {
     old.estimated = true;
 }
 
-fn replace_cell_text(block: &mut Block) {
+pub(super) fn replace_cell_text(block: &mut Block) {
     let Some(table) = &block.table else {
         return;
     };

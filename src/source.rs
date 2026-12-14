@@ -286,6 +286,18 @@ impl Engine {
         control: &Control,
         on_page: impl Fn(&Page),
     ) -> Result<Document> {
+        self.run_filtered(source, dpi, false, pages, control, on_page)
+    }
+
+    pub fn run_filtered(
+        &mut self,
+        source: &Source,
+        dpi: u32,
+        skip_pdf_text: bool,
+        pages: Option<&str>,
+        control: &Control,
+        on_page: impl Fn(&Page),
+    ) -> Result<Document> {
         let numbers = select_pages(pages, source.count())?;
         let mut result = Document {
             source: source.path.clone(),
@@ -303,10 +315,24 @@ impl Engine {
                 "Loading page {number} of {}",
                 source.count()
             ));
-            let image = source.render(number, dpi)?;
-            let page = self
+            let mut image = source.render(number, dpi)?;
+            let glyphs = if let Some(pdf) = source.pdf() {
+                let page = &pdf.pages()[number - 1];
+                let glyphs =
+                    crate::pdf_text::Glyphs::read(page, pixel_to_pdf(page, dpi)?.inverse(), &image);
+                if skip_pdf_text {
+                    glyphs.mask(&mut image);
+                }
+                Some(glyphs)
+            } else {
+                None
+            };
+            let mut page = self
                 .recognize(&image, number, control)
                 .with_context(|| message!("{number}쪽 인식 실패", "OCR failed on page {number}"))?;
+            if !skip_pdf_text && let Some(glyphs) = glyphs {
+                glyphs.restore(&mut page);
+            }
             on_page(&page);
             result.pages.push(page);
         }

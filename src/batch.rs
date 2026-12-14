@@ -18,6 +18,7 @@ use walkdir::WalkDir;
 pub struct Settings {
     pub device: Device,
     pub mode: Mode,
+    pub skip_pdf_text: bool,
     pub dpi: u32,
     pub max_tokens: usize,
     pub pages: Option<String>,
@@ -28,6 +29,7 @@ impl Default for Settings {
         Self {
             device: Device::Auto,
             mode: Mode::Auto,
+            skip_pdf_text: false,
             dpi: DEFAULT_DPI,
             max_tokens: 4096,
             pages: None,
@@ -61,9 +63,10 @@ impl Job {
         on_page: impl Fn(&Page),
     ) -> Result<Document> {
         let source = Source::open(&self.path)?;
-        let doc = engine.run(
+        let doc = engine.run_filtered(
             &source,
             options.dpi,
+            options.skip_pdf_text,
             options.pages.as_deref(),
             control,
             on_page,

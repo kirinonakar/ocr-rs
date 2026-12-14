@@ -106,6 +106,19 @@ fn start_and_settings() -> Result<()> {
         s.act(Action::SetLanguage(Language::En), w, cx);
     })?;
     render(&mut cx, handle, "interface")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::Toggle(Menu::Fonts), w, cx)
+    })?;
+    render(&mut cx, handle, "fonts")?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(!s.fonts.is_empty());
+        s.act(Action::Font(Some(0)), w, cx);
+        assert_eq!(s.output_font().family.as_ref(), s.fonts[0].as_str());
+        s.act(Action::SkipPdfText, w, cx);
+        let saved = ocr_rs::output_options::OutputOptions::read(root.path());
+        assert_eq!(saved.font, s.options.font);
+        assert!(saved.skip_pdf_text);
+    })?;
     handle.update(&mut cx, |s, w, cx| s.act(Action::Dismiss, w, cx))?;
     render(&mut cx, handle, "empty-dark-en")?;
     assert_eq!(
@@ -172,6 +185,17 @@ fn render_recognized_page() -> Result<()> {
         s.act(Action::SelectBlock(3, true), w, cx)
     })?;
     render(&mut cx, handle, "selected")?;
+    handle.update(&mut cx, |s, w, cx| {
+        let old = s.page().unwrap().text();
+        s.edit_block(0, "ⓐ 수정 日本語".into());
+        assert!(s.page().unwrap().markdown().contains("ⓐ 수정 日本語"));
+        assert_eq!(s.page().unwrap().blocks[0].lines[0].text, "ⓐ 수정 日本語");
+        s.act(Action::Undo, w, cx);
+        assert_eq!(s.page().unwrap().text(), old);
+        assert_eq!(s.options.recent.len(), 2);
+        s.act(Action::Toggle(Menu::Recent), w, cx);
+    })?;
+    render(&mut cx, handle, "recent")?;
     handle.update(&mut cx, |s, w, cx| {
         s.act(Action::Toggle(Menu::Batch), w, cx)
     })?;

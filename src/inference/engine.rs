@@ -11,6 +11,7 @@ use image::{Rgb, RgbImage, imageops};
 
 /// One model instance for the entire run, including mixed PDF/image batches.
 pub struct Engine {
+    detector: Option<super::detector::Detector>,
     layout: Option<Layout>,
     recognizer: Recognizer,
     mode: Mode,
@@ -55,7 +56,13 @@ impl Engine {
         } else {
             None
         };
+        let detector = if layout.is_some() {
+            Some(super::detector::Detector::new(assets).context("PP-OCRv6")?)
+        } else {
+            None
+        };
         Ok(Self {
+            detector,
             layout,
             recognizer,
             mode,
@@ -99,6 +106,40 @@ impl Engine {
         if uniform(image) {
             return Ok(page);
         }
+        // Keep the llama context on its owning thread. Only the separate
+        // ONNX session is borrowed by the detector worker.
+        let mut detector = self.detector.take();
+        let outcome = std::thread::scope(|scope| {
+            let job = detector
+                .as_mut()
+                .filter(|_| self.mode == Mode::Auto)
+                .map(|d| scope.spawn(move || d.detect(image)));
+            let result = self.read_regions(image, number, control, &mut page);
+            let boxes = job.map(|j| {
+                j.join()
+                    .unwrap_or_else(|_| anyhow::bail!("PP-OCRv6 worker failed"))
+            });
+            result?;
+            match boxes.transpose() {
+                Ok(b) => Ok::<_, anyhow::Error>(b.unwrap_or_default()),
+                Err(e) => {
+                    page.warnings.push(format!("PP-OCRv6: {e}"));
+                    Ok(vec![])
+                }
+            }
+        });
+        self.detector = detector;
+        let boxes = outcome?;
+        self.finish_page(image, page, &boxes, control)
+    }
+
+    fn read_regions(
+        &mut self,
+        image: &RgbImage,
+        number: usize,
+        control: &Control,
+        page: &mut Page,
+    ) -> Result<()> {
         let mut regions = if self.mode == Mode::Auto
             && let Some(layout) = &mut self.layout
         {
@@ -120,6 +161,7 @@ impl Engine {
             );
             regions.push(Region::whole(image, Mode::Spotting));
         }
+        let mut reads = std::collections::VecDeque::new();
         for (index, &region) in regions.iter().enumerate() {
             control.check()?;
             control.status(message!(
@@ -129,6 +171,43 @@ impl Engine {
                 regions.len(),
                 region.kind
             ));
+            if reads.is_empty() && self.recognizer.slots > 1 && region.kind != "vertical_text" {
+                let group = &regions[index..];
+                let mut pixels = 0.;
+                let crops: Vec<_> = group
+                    .iter()
+                    .take(32)
+                    .take_while(|r| {
+                        pixels += r.quad.area();
+                        r.kind != "vertical_text" && pixels < 9_000_000.
+                    })
+                    .map(|&r| {
+                        let (im, b) = layout::crop(image, r);
+                        let (im, b) = pad_thin(im, b);
+                        (im, b, r.mode)
+                    })
+                    .collect();
+                if crops.len() > 1 {
+                    let requests: Vec<_> = crops.iter().map(|(im, _, mode)| (im, *mode)).collect();
+                    let outputs =
+                        self.recognizer
+                            .generate_many(&requests, self.max_tokens, control)?;
+                    reads.extend(crops.into_iter().zip(outputs));
+                }
+            }
+            if let Some(((crop, bounds, _), read)) = reads.pop_front() {
+                if let Some(block) = self.process(
+                    &crop,
+                    region,
+                    bounds,
+                    &mut page.warnings,
+                    control,
+                    Some(read),
+                )? {
+                    page.blocks.push(block);
+                }
+                continue;
+            }
             let (mut crop, bounds) = layout::crop(image, region);
             if region.kind == "vertical_text" {
                 super::geometry::clear_edge(&mut crop);
@@ -186,7 +265,9 @@ impl Engine {
                 }
             }
             let (crop, bounds) = pad_thin(crop, bounds);
-            if let Some(block) = self.process(&crop, region, bounds, &mut page.warnings, control)? {
+            if let Some(block) =
+                self.process(&crop, region, bounds, &mut page.warnings, control, None)?
+            {
                 page.blocks.push(block);
             }
         }
@@ -194,25 +275,118 @@ impl Engine {
             let region = Region::whole(image, Mode::Text);
             let (crop, bounds) = layout::crop(image, region);
             let (crop, bounds) = pad_thin(crop, bounds);
-            if let Some(block) = self.process(&crop, region, bounds, &mut page.warnings, control)? {
+            if let Some(block) =
+                self.process(&crop, region, bounds, &mut page.warnings, control, None)?
+            {
                 page.blocks.push(block);
             }
         }
+        Ok(())
+    }
+
+    fn finish_page(
+        &mut self,
+        image: &RgbImage,
+        mut page: Page,
+        boxes: &[Quad],
+        control: &Control,
+    ) -> Result<Page> {
+        let (width, height) = image.dimensions();
         // Locations from padded crops may extend just beyond the original.
         for block in &mut page.blocks {
+            control.check()?;
+            if let Some(rows) = super::detector::missing_rows(block, boxes) {
+                // Recover a truncated paragraph with independent line crops.
+                let mut replacement = vec![];
+                for group in rows.chunks(12) {
+                    let crops: Vec<_> = group
+                        .iter()
+                        .map(|q| {
+                            let mut region = Region::whole(image, Mode::Text);
+                            region.quad = *q;
+                            let (im, bounds) = layout::crop(image, region);
+                            pad_thin(im, bounds).0
+                        })
+                        .collect();
+                    let requests: Vec<_> = crops.iter().map(|im| (im, Mode::Text)).collect();
+                    for (read, quad) in self
+                        .recognizer
+                        .generate_many(&requests, self.max_tokens.min(512), control)?
+                        .into_iter()
+                        .zip(group)
+                    {
+                        if !read.text.is_empty() && read.warning.is_none() {
+                            replacement.push(crate::Line {
+                                text: read.text.replace('\n', " "),
+                                quad: *quad,
+                                estimated: false,
+                            });
+                        }
+                    }
+                }
+                if replacement.len() == rows.len() {
+                    block.lines = replacement;
+                    super::refine::update_text(block);
+                }
+            }
             let aligned = super::geometry::align_rows(image, block);
+            if !aligned {
+                super::detector::refine(block, boxes);
+            }
             for line in &mut block.lines {
                 if !aligned && block.kind != "vertical_text" && !line.estimated {
                     super::geometry::align_y(image, line);
                 }
                 line.quad = line.quad.clamp(width as f32, height as f32);
             }
+            super::circles::correct(image, block);
             if block.table.is_none() {
                 block.lines.retain(|line| line.quad.valid());
             }
             if block.lines.is_empty() {
                 block.lines = structure::estimate_lines(&block.text, block.quad);
             }
+        }
+        let text_boxes = page
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind.as_str(), "text" | "doc_title" | "paragraph_title"))
+            .flat_map(|b| b.lines.iter().map(|l| l.quad))
+            .collect::<Vec<_>>();
+        for block in page.blocks.iter_mut().filter(|b| b.kind == "image") {
+            // A page-sized frame may include part of a nearby text line.
+            // Prefer the dedicated region when the illustration repeats it.
+            block.lines.retain(|line| {
+                !text_boxes
+                    .iter()
+                    .any(|q| q.overlap(line.quad) > 0.60 * line.quad.area())
+            });
+            super::refine::update_text(block);
+        }
+        // Large illustrations and empty ruled frames can elicit a stray
+        // label along the border. Discard it only if there is no supporting
+        // detection and the predicted line has no glyph-sized ink.
+        if !boxes.is_empty() {
+            page.blocks.retain(|block| {
+                block.kind != "image"
+                    || block.lines.iter().any(|line| {
+                        let q = line.quad;
+                        if boxes.iter().any(|d| d.overlap(q) > 0.) {
+                            return true;
+                        }
+                        let [x, y, r, b] = q.bounds();
+                        let mut rows = 0;
+                        for v in y as u32..b as u32 {
+                            let n = (x as u32..r as u32)
+                                .filter(|&u| image.get_pixel(u, v)[1] < 160)
+                                .count();
+                            if n > 3 && (n as f32) < (r - x) * 0.8 {
+                                rows += 1;
+                            }
+                        }
+                        rows as f32 > (b - y) * 0.25
+                    })
+            });
         }
         super::refine::clean_page(&mut page);
         Ok(page)
@@ -236,10 +410,14 @@ impl Engine {
         bounds: Quad,
         warnings: &mut Vec<String>,
         control: &Control,
+        mut first: Option<super::vl::Generation>,
     ) -> Result<Option<Block>> {
-        let generate =
+        let mut generate =
             |recognizer: &mut Recognizer, mode, warnings: &mut Vec<String>| -> Result<String> {
-                let output = recognizer.generate(image, mode, self.max_tokens, control)?;
+                let output = match first.take() {
+                    Some(read) => read,
+                    None => recognizer.generate(image, mode, self.max_tokens, control)?,
+                };
                 if let Some(w) = output.warning {
                     warnings.push(format!("{} · {w}", region.kind));
                 }
@@ -306,11 +484,18 @@ impl Engine {
                     bounds,
                 );
                 if let Some(grid) = &mut structure
-                    && grid.cells.len() == 1
+                    && grid.columns.len() == 2
+                    && (grid.cells.len() == 1
+                        || (grid.cells.len() == 2
+                            && labels.len() >= 5
+                            && lines.first().is_some_and(|l| l.text.chars().count() <= 12)))
                     && super::geometry::same_paragraph(&text, &labels)
                 {
                     // A framed passage may be classified as a single cell.
                     // Retain its frame and the individual spotted rows.
+                    grid.rows = vec![0., 1.];
+                    grid.cells.truncate(1);
+                    grid.cells[0].rowspan = 1;
                     grid.cells[0].line_count = labels.len();
                     lines = labels;
                     text = structure::join_spots(&lines);

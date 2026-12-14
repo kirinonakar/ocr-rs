@@ -132,7 +132,7 @@ pub(super) fn clean_page(page: &mut Page) {
     }
 }
 
-pub(super) fn update_text(block: &mut Block) {
+pub(crate) fn update_text(block: &mut Block) {
     block.text = structure::join_spots(&block.lines);
     block.markdown = match block.kind.as_str() {
         "doc_title" => format!("# {}", block.text),
@@ -221,6 +221,75 @@ pub(super) fn uncovered(image: &RgbImage, regions: &[super::layout::Region]) -> 
     out
 }
 
+impl Block {
+    /// Keep measured positions for corrections with unchanged line breaks.
+    pub fn edit(&mut self, text: &str) -> anyhow::Result<()> {
+        if let Some(grid) = &mut self.table
+            && grid.cells.len() > 1
+        {
+            let rows: Vec<Vec<_>> = text.lines().map(|s| s.split('\t').collect()).collect();
+            anyhow::ensure!(
+                rows.len() + 1 == grid.rows.len()
+                    && rows.iter().all(|r| r.len() + 1 == grid.columns.len()),
+                crate::locale::tr(
+                    "표의 행과 탭으로 구분한 열을 유지해주세요",
+                    "Keep the row count and tab-separated columns"
+                )
+            );
+            let mut lines = vec![];
+            for cell in &mut grid.cells {
+                let value = rows[cell.row][cell.column];
+                let mut line = self
+                    .lines
+                    .get(cell.first_line)
+                    .filter(|_| cell.line_count > 0)
+                    .cloned();
+                cell.first_line = lines.len();
+                cell.line_count = usize::from(!value.is_empty());
+                if !value.is_empty() {
+                    let col = &grid.columns;
+                    let row = &grid.rows;
+                    let area = self.quad.map(Quad::rect(
+                        col[cell.column],
+                        row[cell.row],
+                        col[cell.column + cell.colspan] - col[cell.column],
+                        row[cell.row + cell.rowspan] - row[cell.row],
+                    ));
+                    let mut l = line.take().unwrap_or(crate::Line {
+                        text: String::new(),
+                        quad: area,
+                        estimated: true,
+                    });
+                    l.text = value.to_owned();
+                    lines.push(l);
+                }
+            }
+            self.lines = lines;
+            super::correction::replace_cell_text(self);
+            return Ok(());
+        }
+        if text.lines().count() == self.lines.len() {
+            for (l, value) in self.lines.iter_mut().zip(text.lines()) {
+                l.text = value.to_owned();
+            }
+        } else {
+            self.lines = structure::estimate_lines(text, self.quad);
+        }
+        if let Some(grid) = &mut self.table
+            && let Some(cell) = grid.cells.first_mut()
+        {
+            cell.line_count = self.lines.len();
+        }
+        self.text = text.to_owned();
+        self.markdown = match self.kind.as_str() {
+            "doc_title" => format!("# {text}"),
+            "paragraph_title" => format!("## {text}"),
+            "display_formula" | "inline_formula" => format!("$$\n{text}\n$$"),
+            _ => text.to_owned(),
+        };
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

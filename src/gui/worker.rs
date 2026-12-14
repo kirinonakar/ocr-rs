@@ -351,9 +351,10 @@ impl Work {
                             let done = previous.as_ref().map_or(0, |d| d.pages.len());
                             let dpi = previous.as_ref().map_or(settings.dpi, |d| d.dpi);
                             let backend = native.backend().to_owned();
-                            let mut tail = native.run(
+                            let mut tail = native.run_filtered(
                                 &source,
                                 dpi,
+                                settings.skip_pdf_text,
                                 Some(&format!("{}-", done + 1)),
                                 control,
                                 |p| {
