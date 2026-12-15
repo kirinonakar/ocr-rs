@@ -4,6 +4,7 @@ use crate::{
     Assets, Control, Document, Format, Page, Source, export,
     inference::{Device, Engine, Mode},
     source::{self, DEFAULT_DPI},
+    translate::{Session, Target},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub struct Settings {
     pub dpi: u32,
     pub max_tokens: usize,
     pub pages: Option<String>,
+    /// Translate the recognized text into this language. The translation
+    /// model is loaded only when this option is used.
+    pub translate: Option<Target>,
 }
 
 impl Default for Settings {
@@ -33,6 +37,7 @@ impl Default for Settings {
             dpi: DEFAULT_DPI,
             max_tokens: 4096,
             pages: None,
+            translate: None,
         }
     }
 }
@@ -59,11 +64,12 @@ impl Job {
         &self,
         engine: &mut Engine,
         options: &Settings,
+        translation: Option<&mut Session>,
         control: &Control,
         on_page: impl Fn(&Page),
     ) -> Result<Document> {
         let source = Source::open(&self.path)?;
-        let doc = engine.run_filtered(
+        let mut doc = engine.run_filtered(
             &source,
             options.dpi,
             options.skip_pdf_text,
@@ -72,6 +78,13 @@ impl Job {
             on_page,
         )?;
         drop(source);
+        if let Some(target) = &options.translate {
+            let session = translation.context(tr(
+                "번역 모델을 사용할 수 없습니다",
+                "Translation is not available",
+            ))?;
+            session.translate_document(&mut doc, target, control)?;
+        }
         for (format, target) in &self.targets {
             control.status(message!("저장 중 · {}", "Saving · {}", target.display()));
             export::save(&doc, *format, target, self.overwrite, control).with_context(|| {

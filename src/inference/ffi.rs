@@ -153,6 +153,7 @@ bindings! {
         llama_memory_clear(Ptr,bool);
         llama_memory_seq_rm(Ptr,i32,i32,i32) -> bool;
         llama_vocab_is_eog(Ptr,i32) -> bool;
+        llama_tokenize(Ptr,Str,i32,*mut i32,i32,bool,bool) -> i32;
         llama_token_to_piece(Ptr,i32,*mut c_char,i32,i32,bool) -> i32;
         llama_sampler_init_greedy() -> Ptr;
         llama_sampler_free(Ptr);

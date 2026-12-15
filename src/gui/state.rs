@@ -23,6 +23,19 @@ use std::{
 pub const GITHUB: &str = "https://github.com/kirinonakar/ocr-rs";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Languages offered in the translation menu. The first entry is the default.
+pub const LANGUAGES: [&str; 9] = [
+    "Korean",
+    "English",
+    "Japanese",
+    "Chinese",
+    "Traditional Chinese",
+    "Spanish",
+    "French",
+    "German",
+    "Russian",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boxes {
     Off,
@@ -52,6 +65,7 @@ pub enum Menu {
     Interface,
     Region,
     Fonts,
+    Translate,
     Recent,
     About,
 }
@@ -86,6 +100,7 @@ pub enum Action {
     Recent(usize),
     ClearRecent,
     SkipPdfText,
+    Translate(Option<usize>),
     View(Tab),
     SelectBlock(usize, bool),
     ClearBlock,
@@ -268,6 +283,7 @@ impl Workspace {
             menu: None,
             settings: Settings {
                 skip_pdf_text: options.skip_pdf_text,
+                translate: options.translate.clone(),
                 ..Settings::default()
             },
             options,
@@ -779,6 +795,15 @@ impl Workspace {
             SkipPdfText if !busy => {
                 self.settings.skip_pdf_text = !self.settings.skip_pdf_text;
                 self.options.skip_pdf_text = self.settings.skip_pdf_text;
+                if let Err(e) = self.options.save(&self.config_dir) {
+                    self.fail(e);
+                }
+                self.menu = Some(Menu::Interface);
+            }
+            Translate(index) if !busy => {
+                self.settings.translate =
+                    index.map(|i| ocr_rs::translate::Target::new(LANGUAGES[i]));
+                self.options.translate = self.settings.translate.clone();
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }

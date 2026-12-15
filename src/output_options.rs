@@ -1,3 +1,4 @@
+use crate::translate::Target;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,6 +11,7 @@ use std::{
 pub struct OutputOptions {
     pub font: Option<String>,
     pub skip_pdf_text: bool,
+    pub translate: Option<Target>,
     pub recent: Vec<PathBuf>,
 }
 impl OutputOptions {

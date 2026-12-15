@@ -1,0 +1,670 @@
+//! Translation with the pinned Hy-MT3 GGUF model. The weights are loaded only
+//! when a translation is requested, never while OCR models are loading, and
+//! stay on the thread that owns the decoder.
+use crate::assets::TRANSLATOR;
+use crate::inference::Device;
+use crate::inference::ffi::{Api, Ptr, c_path};
+use crate::locale::tr;
+use crate::message;
+use crate::{Assets, Block, Control, Document};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{convert::Infallible, ffi::CString, ptr, str::FromStr};
+
+const CTX: u32 = 8192;
+const BATCH: u32 = 512;
+const CHUNK: usize = 1200;
+
+/// Default target language when translation is requested without a language.
+pub const DEFAULT_TARGET: &str = "Korean";
+
+/// Target language as natural language, for example `Korean` or `japanese`.
+/// The Hy-MT3 prompt understands the name directly, so any language it knows
+/// can be requested without a fixed list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Target(String);
+
+impl Default for Target {
+    fn default() -> Self {
+        Self(DEFAULT_TARGET.to_owned())
+    }
+}
+
+impl Target {
+    pub fn new(language: &str) -> Self {
+        let language = language.trim();
+        if language.is_empty() {
+            Self::default()
+        } else {
+            Self(language.to_owned())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for Target {
+    type Err = Infallible;
+
+    fn from_str(language: &str) -> Result<Self, Self::Err> {
+        Ok(Self::new(language))
+    }
+}
+
+struct Handle(Ptr, unsafe extern "C" fn(Ptr));
+
+impl Handle {
+    fn new(raw: Ptr, free: unsafe extern "C" fn(Ptr), what: &str) -> Result<Self> {
+        ensure!(
+            !raw.is_null(),
+            message!(
+                "llama.cpp 초기화 실패 · {what}",
+                "llama.cpp initialization failed · {what}"
+            )
+        );
+        Ok(Self(raw, free))
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: each successful initialization creates exactly one owner
+        // paired with its matching destructor in the process-lifetime API.
+        unsafe { (self.1)(self.0) }
+    }
+}
+
+/// Owns one text decoder for the translation model.
+pub struct Translator {
+    api: &'static Api,
+    ctx: Handle,
+    model: Handle,
+    pub backend: String,
+}
+
+impl Translator {
+    fn new(assets: &Assets, device: Device, control: &Control) -> Result<Self> {
+        assets.verify_translator(control)?;
+        let api = Api::global(&assets.runtime())?;
+        if device != Device::Cpu {
+            let result = api
+                .gpu(&assets.runtime())
+                .and_then(|gpu| Self::open(api, assets, gpu, control));
+            match result {
+                Ok(translator) => return Ok(translator),
+                Err(e) if device == Device::Auto => {
+                    control.status(message!("{e} · CPU 사용", "{e} · Switching to CPU"))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Self::open(api, assets, ptr::null_mut(), control)
+    }
+
+    fn open(api: &'static Api, assets: &Assets, gpu: Ptr, control: &Control) -> Result<Self> {
+        control.check()?;
+        let on_gpu = !gpu.is_null();
+        let model_path = c_path(&assets.root.join(TRANSLATOR))?;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().div_ceil(2).clamp(1, 10)) as i32;
+        // SAFETY: a verified, version-locked DLL provides the default params.
+        // The path string and null-terminated device list live through loading
+        // and the context borrows the model for its entire lifetime.
+        unsafe {
+            let backend = if on_gpu {
+                format!("{threads} threads")
+            } else {
+                format!("CPU · {threads} threads")
+            };
+            control.status(message!(
+                "Hy-MT3 번역 모델 로드 중 · {backend}",
+                "Loading Hy-MT3 translation model · {backend}"
+            ));
+            let mut mp = (api.llama_model_default_params)();
+            let mut devices = [gpu, ptr::null_mut()];
+            mp.devices = devices.as_mut_ptr();
+            mp.split_mode = 0;
+            mp.n_gpu_layers = if on_gpu { 99 } else { 0 };
+            let model = Handle::new(
+                (api.llama_model_load_from_file)(model_path.as_ptr(), mp),
+                api.llama_model_free,
+                "Hy-MT3",
+            )?;
+            control.check()?;
+            let mut cp = (api.llama_context_default_params)();
+            cp.n_ctx = CTX;
+            cp.n_seq_max = 1;
+            cp.n_batch = BATCH;
+            cp.n_ubatch = BATCH;
+            cp.n_threads = threads;
+            cp.n_threads_batch = threads;
+            cp.offload_kqv = on_gpu;
+            cp.op_offload = on_gpu;
+            let ctx = Handle::new(
+                (api.llama_init_from_model)(model.0, cp),
+                api.llama_free,
+                "translation decoder",
+            )?;
+            let backend = if on_gpu {
+                format!("Vulkan · Hy-MT3")
+            } else {
+                backend
+            };
+            Ok(Self {
+                api,
+                ctx,
+                model,
+                backend,
+            })
+        }
+    }
+
+    /// Greedy generation for one prompt of the Hy-MT3 chat format.
+    fn generate(&mut self, prompt: &str, max_tokens: usize, control: &Control) -> Result<String> {
+        let api = self.api;
+        let ctx = self.ctx.0;
+        let prompt = CString::new(prompt).context(tr(
+            "번역 입력에 사용할 수 없는 문자가 있습니다",
+            "The text contains characters that cannot be translated",
+        ))?;
+        // SAFETY: inference is exclusive (&mut self). The prompt outlives
+        // tokenization, every returned length is checked, and only the last
+        // logit of each batch is read. One sequence is used at a time.
+        unsafe {
+            let vocab = (api.llama_model_get_vocab)(self.model.0);
+            let memory = (api.llama_get_memory)(ctx);
+            ensure!(
+                !vocab.is_null() && !memory.is_null(),
+                tr("잘못된 모델 상태", "Invalid model state")
+            );
+            let len = prompt.as_bytes().len() as i32;
+            let needed = (api.llama_tokenize)(
+                vocab,
+                prompt.as_ptr(),
+                len,
+                ptr::null_mut(),
+                0,
+                false,
+                true,
+            );
+            ensure!(
+                needed < 0,
+                message!(
+                    "번역 입력 토큰화 실패 ({needed})",
+                    "Translation input tokenization failed ({needed})"
+                )
+            );
+            let mut tokens = vec![0i32; (-needed) as usize];
+            let count = (api.llama_tokenize)(
+                vocab,
+                prompt.as_ptr(),
+                len,
+                tokens.as_mut_ptr(),
+                tokens.len() as i32,
+                false,
+                true,
+            );
+            ensure!(
+                count > 0,
+                message!(
+                    "번역 입력 토큰화 실패 ({count})",
+                    "Translation input tokenization failed ({count})"
+                )
+            );
+            tokens.truncate(count as usize);
+            ensure!(
+                tokens.len() + max_tokens + 8 < CTX as usize,
+                tr(
+                    "번역할 내용이 너무 깁니다",
+                    "The text is too long to translate"
+                )
+            );
+            (api.llama_memory_clear)(memory, false);
+            let sampler = Handle::new(
+                (api.llama_sampler_init_greedy)(),
+                api.llama_sampler_free,
+                "sampler",
+            )?;
+            let batch = Handle::new(
+                (api.llama_batch_ext_init)(ctx),
+                api.llama_batch_ext_free,
+                "batch",
+            )?;
+            let mut pos = 0i32;
+            for chunk in tokens.chunks(BATCH as usize) {
+                control.check()?;
+                (api.llama_batch_ext_clear)(batch.0);
+                for (i, &token) in chunk.iter().enumerate() {
+                    let index = (api.llama_batch_ext_add_token)(batch.0, 0, token);
+                    let positions = [pos, pos, pos, 0];
+                    ensure!(
+                        index == i as i32
+                            && (api.llama_batch_ext_set_pos)(
+                                batch.0,
+                                index,
+                                positions.as_ptr()
+                            )
+                            && (api.llama_batch_ext_set_output_logits)(
+                                batch.0,
+                                index,
+                                i + 1 == chunk.len(),
+                            ),
+                        tr("토큰 배치 오류", "Invalid token batch")
+                    );
+                    pos += 1;
+                }
+                let code = (api.llama_process)(ctx, 1, batch.0);
+                ensure!(
+                    code == 0,
+                    message!("번역 처리 실패 ({code})", "Translation decoding failed ({code})")
+                );
+            }
+            let mut id = (api.llama_sampler_sample)(sampler.0, ctx, -1);
+            let mut ids = Vec::new();
+            let mut bytes = Vec::new();
+            let mut warning = None;
+            let mut piece = vec![0u8; 512];
+            loop {
+                control.check()?;
+                ensure!(id >= 0, tr("토큰 생성 실패", "Token generation failed"));
+                if (api.llama_vocab_is_eog)(vocab, id) {
+                    break;
+                }
+                ids.push(id);
+                if stuck(&ids) {
+                    warning = Some(
+                        tr(
+                            "동일한 내용이 반복되어 번역을 중단했습니다",
+                            "Repetition detected. Translation stopped.",
+                        )
+                        .to_owned(),
+                    );
+                    break;
+                }
+                let mut n = (api.llama_token_to_piece)(
+                    vocab,
+                    id,
+                    piece.as_mut_ptr().cast(),
+                    piece.len() as i32,
+                    0,
+                    true,
+                );
+                if n < 0 {
+                    ensure!(
+                        n >= -1024 * 1024,
+                        tr("비정상 토큰 길이", "Invalid token length")
+                    );
+                    piece.resize((-n) as usize, 0);
+                    n = (api.llama_token_to_piece)(
+                        vocab,
+                        id,
+                        piece.as_mut_ptr().cast(),
+                        piece.len() as i32,
+                        0,
+                        true,
+                    );
+                }
+                ensure!(n >= 0, tr("토큰 변환 실패", "Token conversion failed"));
+                bytes.extend_from_slice(&piece[..n as usize]);
+                if ids.len() >= max_tokens {
+                    warning = Some(
+                        tr(
+                            "출력 토큰 한도에 도달했습니다",
+                            "Output token limit reached",
+                        )
+                        .to_owned(),
+                    );
+                    break;
+                }
+                (api.llama_batch_ext_clear)(batch.0);
+                let index = (api.llama_batch_ext_add_token)(batch.0, 0, id);
+                let positions = [pos, pos, pos, 0];
+                ensure!(
+                    index == 0
+                        && (api.llama_batch_ext_set_pos)(batch.0, index, positions.as_ptr())
+                        && (api.llama_batch_ext_set_output_logits)(batch.0, index, true),
+                    tr("토큰 배치 오류", "Invalid token batch")
+                );
+                pos += 1;
+                let code = (api.llama_process)(ctx, 1, batch.0);
+                ensure!(
+                    code == 0,
+                    message!("번역 처리 실패 ({code})", "Translation decoding failed ({code})")
+                );
+                id = (api.llama_sampler_sample)(sampler.0, ctx, 0);
+            }
+            if let Some(w) = warning {
+                control.status(w);
+            }
+            Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+        }
+    }
+
+    /// Translate text of any length by splitting it into context-sized pieces.
+    pub fn text(&mut self, text: &str, target: &Target, control: &Control) -> Result<String> {
+        if text.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let mut out = Vec::new();
+        for piece in chunks(text) {
+            control.check()?;
+            let budget = (piece.chars().count() * 3).clamp(128, 2048);
+            let prompt = format!(
+                "<｜hy_begin▁of▁sentence｜><｜hy_User｜>Translate the following text into {target}. Note that you should only output the translated result without any additional explanation:\n{piece}<｜hy_Assistant｜>"
+            );
+            let translated = self.generate(&prompt, budget, control)?;
+            if !translated.is_empty() {
+                out.push(translated);
+            }
+        }
+        Ok(out.join("\n"))
+    }
+
+    /// Replace the recognized text with its translation. Geometry stays intact
+    /// so overlays and exported boxes keep matching the original page.
+    pub fn document(&mut self, doc: &mut Document, target: &Target, control: &Control) -> Result<()> {
+        doc.translated = Some(target.clone());
+        let total: usize = doc.pages.iter().map(|p| p.blocks.len()).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let mut done = 0;
+        for page in &mut doc.pages {
+            for block in &mut page.blocks {
+                control.check()?;
+                done += 1;
+                control.status(message!(
+                    "번역 중 · {done}/{total} · {target}",
+                    "Translating · {done}/{total} · {target}"
+                ));
+                translate_block(self, block, target, control)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn translate_block(
+    translator: &mut Translator,
+    block: &mut Block,
+    target: &Target,
+    control: &Control,
+) -> Result<()> {
+    if block.is_formula() {
+        return Ok(());
+    }
+    for line in &mut block.lines {
+        control.check()?;
+        let original = line.text.trim();
+        if original.is_empty() || !original.chars().any(char::is_alphabetic) {
+            continue;
+        }
+        let translated = translator.text(original, target, control)?;
+        if !translated.is_empty() {
+            line.text = translated;
+        }
+    }
+    if block.table.is_some() {
+        refresh_table(block);
+    } else if !block.lines.is_empty() {
+        crate::inference::refine::update_text(block);
+    }
+    Ok(())
+}
+
+/// Rebuild the table text and Markdown from the translated cell lines.
+fn refresh_table(block: &mut Block) {
+    let Some(table) = &block.table else {
+        return;
+    };
+    let rows = table.rows.len().saturating_sub(1);
+    let columns = table.columns.len().saturating_sub(1);
+    if rows == 0 || columns == 0 {
+        return;
+    }
+    let merged = table.cells.iter().any(|c| c.colspan > 1 || c.rowspan > 1);
+    let mut values = vec![vec![String::new(); columns]; rows];
+    for cell in &table.cells {
+        if cell.row >= rows || cell.column >= columns {
+            continue;
+        }
+        let start = cell.first_line.min(block.lines.len());
+        let end = (cell.first_line + cell.line_count).min(block.lines.len());
+        values[cell.row][cell.column] = block.lines[start..end]
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let text = values
+        .iter()
+        .map(|row| row.join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let markdown = if merged {
+        let mut markup = String::from("<table>\n");
+        for (r, row) in values.iter().enumerate() {
+            markup.push_str("<tr>");
+            for (c, value) in row.iter().enumerate() {
+                let Some(cell) = table
+                    .cells
+                    .iter()
+                    .find(|cell| cell.row == r && cell.column == c)
+                else {
+                    continue;
+                };
+                let mut attrs = String::new();
+                if cell.colspan > 1 {
+                    attrs.push_str(&format!(" colspan=\"{}\"", cell.colspan));
+                }
+                if cell.rowspan > 1 {
+                    attrs.push_str(&format!(" rowspan=\"{}\"", cell.rowspan));
+                }
+                markup.push_str(&format!(
+                    "<td{attrs}>{}</td>",
+                    crate::inline::html(value)
+                ));
+            }
+            markup.push_str("</tr>\n");
+        }
+        markup.push_str("</table>");
+        markup
+    } else {
+        let mut markup = String::new();
+        for (r, row) in values.iter().enumerate() {
+            markup.push('|');
+            for value in row {
+                let escaped = crate::inline::html(value)
+                    .replace('|', "\\|")
+                    .replace('\n', "<br>");
+                markup.push_str(&format!(" {escaped} |"));
+            }
+            markup.push('\n');
+            if r == 0 {
+                markup.push_str(&format!("|{}\n", " --- |".repeat(columns)));
+            }
+        }
+        markup.trim_end().to_owned()
+    };
+    block.text = text;
+    block.markdown = markdown;
+}
+
+fn chunks(text: &str) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        for part in split_long(line) {
+            if !current.is_empty() && current.chars().count() + part.chars().count() + 1 > CHUNK {
+                chunks.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(&part);
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(text.trim().to_owned());
+    }
+    chunks
+}
+
+fn split_long(line: &str) -> Vec<String> {
+    if line.chars().count() <= CHUNK {
+        return vec![line.to_owned()];
+    }
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    for sentence in sentence_split(line) {
+        let size = sentence.chars().count();
+        if size > CHUNK {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+            let mut buffer = String::new();
+            for ch in sentence.chars() {
+                if buffer.chars().count() >= CHUNK {
+                    parts.push(std::mem::take(&mut buffer));
+                }
+                buffer.push(ch);
+            }
+            if !buffer.is_empty() {
+                current = buffer;
+            }
+            continue;
+        }
+        if !current.is_empty() && current.chars().count() + size > CHUNK {
+            parts.push(std::mem::take(&mut current));
+        }
+        current.push_str(&sentence);
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn sentence_split(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in line.chars() {
+        current.push(ch);
+        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | ';' | '；') {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn stuck(tokens: &[i32]) -> bool {
+    if tokens.len() < 96 || !tokens.len().is_multiple_of(8) {
+        return false;
+    }
+    (1..=64.min(tokens.len() / 5)).any(|period| {
+        let len = 96.max(period * 5);
+        let tail = &tokens[tokens.len() - len..];
+        tail[period..] == tail[..len - period]
+    })
+}
+
+/// Lazily created translation model. Loading happens on the first request, so
+/// starting OCR or opening documents never reads the translation weights.
+pub struct Session {
+    assets: Assets,
+    device: Device,
+    translator: Option<Translator>,
+}
+
+impl Session {
+    pub fn new(assets: &Assets, device: Device) -> Self {
+        Self {
+            assets: assets.clone(),
+            device,
+            translator: None,
+        }
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.translator.is_some()
+    }
+
+    pub fn unload(&mut self) {
+        self.translator = None;
+    }
+
+    fn get(&mut self, control: &Control) -> Result<&mut Translator> {
+        if self.translator.is_none() {
+            ensure!(
+                self.assets.translator_ready(),
+                message!(
+                    "{} 누락. 모델 다운로드를 실행하세요 (ocr-rs-cli models download)",
+                    "{} is missing. Download models with ocr-rs-cli models download.",
+                    TRANSLATOR
+                )
+            );
+            self.translator = Some(Translator::new(&self.assets, self.device, control)?);
+        }
+        Ok(self.translator.as_mut().unwrap())
+    }
+
+    pub fn translate_document(
+        &mut self,
+        doc: &mut Document,
+        target: &Target,
+        control: &Control,
+    ) -> Result<()> {
+        self.get(control)?.document(doc, target, control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_is_split_within_the_chunk_budget() {
+        let line = "This is a sentence. ".repeat(200);
+        let pieces = chunks(&line);
+        assert!(pieces.len() > 1);
+        assert!(pieces.iter().all(|p| p.chars().count() <= CHUNK + 1));
+        assert_eq!(
+            pieces
+                .iter()
+                .flat_map(|p| p.chars())
+                .filter(|c| *c == '.')
+                .count(),
+            200
+        );
+    }
+
+    #[test]
+    fn natural_language_targets_default_to_korean() {
+        assert_eq!(Target::default().as_str(), "Korean");
+        assert_eq!(Target::new("   ").as_str(), "Korean");
+        assert_eq!(" japanese ".parse::<Target>().unwrap().as_str(), "japanese");
+        assert_eq!(
+            serde_json::to_string(&Target::default()).unwrap(),
+            "\"Korean\""
+        );
+    }
+}

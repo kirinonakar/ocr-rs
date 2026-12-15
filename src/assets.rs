@@ -23,6 +23,7 @@ use zip::ZipArchive;
 pub const LAYOUT: &str = "PP-DocLayoutV4.onnx";
 pub const MODEL: &str = "PaddleOCR-VL-1.8-GGUF.gguf";
 pub const PROJECTOR: &str = "PaddleOCR-VL-1.8-GGUF-mmproj.gguf";
+pub const TRANSLATOR: &str = "Hy-MT3-1.8B-Q8_0.gguf";
 
 #[derive(Deserialize)]
 struct Entry {
@@ -40,6 +41,20 @@ struct Package {
     url: String,
     #[serde(default)]
     extract: Vec<Entry>,
+    /// Optional packages are installed with the others but are not needed
+    /// for OCR, so a missing translation model never blocks recognition.
+    #[serde(default)]
+    optional: bool,
+}
+
+impl Package {
+    fn ready(&self, root: &Path, runtime: &Path) -> bool {
+        if self.extract.is_empty() {
+            self.file.present(root)
+        } else {
+            self.extract.iter().all(|e| e.present(runtime))
+        }
+    }
 }
 
 static PACKAGES: LazyLock<Vec<Package>> = LazyLock::new(|| {
@@ -118,26 +133,52 @@ impl Assets {
     }
 
     pub fn status(&self) -> Vec<FileStatus> {
+        let runtime = self.runtime();
         PACKAGES
             .iter()
             .map(|p| FileStatus {
                 name: p.file.name.clone(),
                 bytes: p.file.size,
-                ready: if p.extract.is_empty() {
-                    p.file.present(&self.root)
-                } else {
-                    p.extract.iter().all(|e| e.present(&self.runtime()))
-                },
+                ready: p.ready(&self.root, &runtime),
             })
             .collect()
     }
 
     pub fn ready(&self) -> bool {
-        self.status().iter().all(|s| s.ready)
+        let runtime = self.runtime();
+        PACKAGES
+            .iter()
+            .filter(|p| !p.optional)
+            .all(|p| p.ready(&self.root, &runtime))
+    }
+
+    /// The translation model is checked only when a translation is requested.
+    pub fn translator_ready(&self) -> bool {
+        PACKAGES
+            .iter()
+            .find(|p| p.file.name == TRANSLATOR)
+            .is_some_and(|p| p.ready(&self.root, &self.runtime()))
+    }
+
+    pub fn verify_translator(&self, control: &Control) -> Result<()> {
+        let p = PACKAGES
+            .iter()
+            .find(|p| p.file.name == TRANSLATOR)
+            .context("translation model entry")?;
+        control.status(message!("검증 중 · {}", "Verifying · {}", p.file.name));
+        ensure!(
+            p.file.valid(&self.root, control)?,
+            message!(
+                "{} 누락 또는 손상. 모델 다운로드를 실행하세요 (ocr-rs-cli models download)",
+                "{} is missing or damaged. Download models with ocr-rs-cli models download.",
+                p.file.name
+            )
+        );
+        Ok(())
     }
 
     pub fn verify(&self, control: &Control) -> Result<()> {
-        for p in PACKAGES.iter() {
+        for p in PACKAGES.iter().filter(|p| !p.optional) {
             let (base, files) = if p.extract.is_empty() {
                 (self.root.clone(), std::slice::from_ref(&p.file))
             } else {

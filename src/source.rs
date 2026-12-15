@@ -342,6 +342,7 @@ impl Engine {
             dpi,
             model: "PaddleOCR-VL-1.8",
             backend: self.backend().to_owned(),
+            translated: None,
             pages: Vec::with_capacity(numbers.len()),
         };
         for number in numbers {

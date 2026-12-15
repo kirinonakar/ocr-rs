@@ -6,6 +6,7 @@ use ocr_rs::{
     batch::{self, Settings},
     inference::{Device, Engine, Mode},
     source::supported,
+    translate::{Session, Target},
 };
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
@@ -38,6 +39,7 @@ pub fn serve(assets: Assets, roots: Vec<PathBuf>) -> Result<()> {
                 assets,
                 roots,
                 engine: None,
+                translation: None,
             };
             while let Some(request) = rx.blocking_recv() {
                 let answer = state.invoke(&request.name, request.args, &request.control);
@@ -150,6 +152,7 @@ fn tools() -> Vec<Tool> {
         "skip_pdf_text":{"type":"boolean","default":false,"description":"Skip existing visible PDF text"},
         "dpi":{"type":"integer","minimum":72,"maximum":600,"default":180},
         "pages":{"type":"string","description":"One-based page ranges, e.g. 1,3-5,8-"},
+        "translate":{"type":"string","default":"Korean","description":"Translate recognized text into this language in natural language, e.g. Korean or japanese. The Hy-MT3 model is loaded on first use."},
         "max_tokens":{"type":"integer","minimum":32,"maximum":6144,"default":4096},
         "include_boxes":{"type":"boolean","default":false,"description":"Include page and line quadrilaterals (pixels from top left)."},
         "include_text":{"type":"boolean","description":"Include Markdown inline. Defaults to true for one file or if no output folder was given."},
@@ -200,6 +203,7 @@ struct Arguments {
     dpi: Option<u32>,
     skip_pdf_text: bool,
     pages: Option<String>,
+    translate: Option<Target>,
     max_tokens: Option<usize>,
     output_dir: Option<PathBuf>,
     formats: Vec<Format>,
@@ -211,6 +215,7 @@ struct Worker {
     assets: Assets,
     roots: Vec<PathBuf>,
     engine: Option<(Device, Engine)>,
+    translation: Option<Session>,
 }
 
 fn allow(path: &Path, roots: &[PathBuf]) -> Result<()> {
@@ -238,6 +243,7 @@ impl Worker {
             ensure!(args == json!({}), "Model tools take no arguments");
             if name == "models_download" {
                 self.engine = None;
+                self.translation = None;
                 self.assets.install(control)?;
             }
             return Ok(CallToolResult::structured(
@@ -277,6 +283,7 @@ impl Worker {
             device: args.device,
             mode: args.mode,
             pages: args.pages,
+            translate: args.translate,
             skip_pdf_text: args.skip_pdf_text,
             dpi: args.dpi.unwrap_or(defaults.dpi),
             max_tokens: args.max_tokens.unwrap_or(defaults.max_tokens),
@@ -297,6 +304,10 @@ impl Worker {
         let (_, engine) = self.engine.as_mut().unwrap();
         engine.set_mode(options.mode)?;
         engine.set_limit(options.max_tokens)?;
+        // The translation weights load only when a request asks for them.
+        if options.translate.is_some() && self.translation.is_none() {
+            self.translation = Some(Session::new(&self.assets, key));
+        }
         let mut results = Vec::new();
         let mut failures = 0;
         for (i, job) in jobs.iter().enumerate() {
@@ -304,7 +315,13 @@ impl Worker {
             control.status(format!("{}/{} · {}", i + 1, jobs.len(), job.path.display()));
             let mut run = || {
                 ensure!(supported(&job.path), "Unsupported file type");
-                job.run(engine, &options, control, |_| {})
+                job.run(
+                    engine,
+                    &options,
+                    self.translation.as_mut(),
+                    control,
+                    |_| {},
+                )
             };
             match run() {
                 Ok(doc) => {

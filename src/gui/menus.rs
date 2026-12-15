@@ -64,6 +64,12 @@ fn group(pal: Palette, name: &str) -> Div {
         .py(px(7.))
 }
 
+/// Label of the options item: the action, then the currently selected language.
+fn translation_label(current: Option<&str>) -> String {
+    let current = current.unwrap_or_else(|| tr("번역 안 함", "No translation"));
+    format!("{} · {current}", tr("번역 언어 선택", "Translation language"))
+}
+
 impl Workspace {
     pub fn menu_view(
         &self,
@@ -74,7 +80,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = self.ui.theme.palette();
-        let modal = matches!(which, Menu::Models | Menu::Batch | Menu::About);
+        let modal = matches!(
+            which,
+            Menu::Models | Menu::Batch | Menu::About | Menu::Translate
+        );
         let base = col()
             .id("popover")
             .absolute()
@@ -143,6 +152,15 @@ impl Workspace {
                     tr("PDF 기존 텍스트 제외", "Skip existing PDF text"),
                     Icon::Doc,
                     self.settings.skip_pdf_text,
+                    cx,
+                ))
+                .child(group(pal, tr("번역", "Translation")))
+                .child(item(
+                    pal,
+                    Action::Toggle(Menu::Translate),
+                    &translation_label(self.settings.translate.as_ref().map(|t| t.as_str())),
+                    Icon::Language,
+                    self.settings.translate.is_some(),
                     cx,
                 ))
                 .child(group(pal, tr("MCP 기본 설정", "MCP configuration")))
@@ -541,6 +559,66 @@ impl Workspace {
                     )
                     .w_full()
                     .h(px(37.)),
+                ),
+            Menu::Translate => base
+                .w(px(320.))
+                .left(px((w - 320.) / 2.))
+                .top(px((h - 500.) / 2.))
+                .p(px(19.))
+                .gap(px(6.))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon(Icon::Language, 20., pal.accent))
+                        .child(title(pal, tr("번역 언어 선택", "Translation language")))
+                        .child(spacer())
+                        .child(square(
+                            pal,
+                            "dismiss",
+                            Action::Dismiss,
+                            Icon::Close,
+                            true,
+                            cx,
+                        )),
+                )
+                .child(
+                    label(
+                        tr(
+                            "인식한 텍스트를 선택한 언어로 번역합니다. 첫 번역 요청 시 Hy-MT3 모델을 불러옵니다.",
+                            "Recognized text is translated into the selected language. Hy-MT3 loads on the first translation request.",
+                        ),
+                        12.,
+                        pal.muted,
+                    )
+                    .line_height(px(19.))
+                    .mb(px(4.)),
+                )
+                .child(item(
+                    pal,
+                    Action::Translate(None),
+                    tr("번역 안 함", "No translation"),
+                    Icon::Close,
+                    self.settings.translate.is_none(),
+                    cx,
+                ))
+                .child(
+                    col()
+                        .id("translation-languages")
+                        .max_h(px(h - 300.))
+                        .overflow_y_scroll()
+                        .children(LANGUAGES.iter().enumerate().map(|(i, name)| {
+                            item(
+                                pal,
+                                Action::Translate(Some(i)),
+                                name,
+                                Icon::Language,
+                                self.settings
+                                    .translate
+                                    .as_ref()
+                                    .is_some_and(|t| t.as_str() == *name),
+                                cx,
+                            )
+                        })),
                 ),
             Menu::Models => {
                 let mut content = base

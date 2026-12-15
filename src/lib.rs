@@ -16,3 +16,4 @@ pub use control::Control;
 pub mod math;
 pub mod output_options;
 mod pdf_text;
+pub mod translate;

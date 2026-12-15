@@ -8,6 +8,7 @@ use ocr_rs::{
     batch::{self, Settings},
     export,
     inference::{Device, Engine, Mode},
+    translate::Session,
 };
 use std::{
     path::PathBuf,
@@ -176,6 +177,9 @@ impl ModelWorker {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let mut engine = None;
+                let mut assets_loaded: Option<Assets> = None;
+                // Loaded on the first translated document, never at start-up.
+                let mut translation: Option<Session> = None;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         Command::Load {
@@ -188,6 +192,7 @@ impl ModelWorker {
                                 continue;
                             }
                             drop(engine.take());
+                            translation = None;
                             let result = protect(|| {
                                 if !assets.ready() {
                                     return Ok(None);
@@ -199,10 +204,19 @@ impl ModelWorker {
                                 engine = Some(loaded);
                                 Ok(Some(name))
                             });
+                            assets_loaded = Some(assets);
                             let _ = feedback.send(Event::Loaded(ticket, result));
                         }
                         Command::Task(task, control) => {
-                            let result = protect(|| task.run(engine.as_mut(), &control, &feedback));
+                            let result = protect(|| {
+                                task.run(
+                                    engine.as_mut(),
+                                    assets_loaded.as_ref(),
+                                    &mut translation,
+                                    &control,
+                                    &feedback,
+                                )
+                            });
                             let _ = feedback.send(Event::Finish(result));
                         }
                     }
@@ -248,7 +262,9 @@ impl ModelWorker {
                 .name("ocr-rs-io".into())
                 .stack_size(12 * 1024 * 1024)
                 .spawn(move || {
-                    let outcome = protect(|| task.run(None, &worker, &events));
+                    let mut translation = None;
+                    let outcome =
+                        protect(|| task.run(None, None, &mut translation, &worker, &events));
                     let _ = events.send(Event::Finish(outcome));
                 })?;
         } else {
@@ -275,6 +291,8 @@ impl Work {
     fn run(
         self,
         mut engine: Option<&mut Engine>,
+        assets: Option<&Assets>,
+        translation: &mut Option<Session>,
         control: &Control,
         events: &UnboundedSender<Event>,
     ) -> Result<String> {
@@ -409,6 +427,7 @@ impl Work {
                                             dpi,
                                             model: "PaddleOCR-VL-1.8",
                                             backend: backend.clone(),
+                                            translated: None,
                                             pages: vec![p.clone()],
                                         },
                                     ));
@@ -416,6 +435,13 @@ impl Work {
                             )?;
                             if let Some(prev) = previous {
                                 tail.pages.splice(0..0, prev.pages.iter().cloned());
+                            }
+                            if let Some(target) = &settings.translate {
+                                let assets = assets
+                                    .context(tr("모델 준비 실패", "Model not ready"))?;
+                                let session = translation
+                                    .get_or_insert_with(|| Session::new(assets, settings.device));
+                                session.translate_document(&mut tail, target, control)?;
                             }
                             Ok(tail)
                         });

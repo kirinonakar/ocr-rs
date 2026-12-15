@@ -47,6 +47,7 @@ fn recognized_with(path: &Path, label: &str) -> Result<Document> {
         dpi: 144,
         model: "PaddleOCR-VL-1.8",
         backend: "test".into(),
+        translated: None,
         pages,
     })
 }

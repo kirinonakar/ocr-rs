@@ -3,7 +3,7 @@ mod circles;
 mod correction;
 mod detector;
 mod engine;
-mod ffi;
+pub(crate) mod ffi;
 mod geometry;
 mod layout;
 mod order;

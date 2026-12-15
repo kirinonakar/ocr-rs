@@ -116,5 +116,12 @@
         "path": "onnxruntime-win-x64-1.32.0/ThirdPartyNotices.txt"
       }
     ]
+  },
+  {
+    "name": "Hy-MT3-1.8B-Q8_0.gguf",
+    "size": 1908528448,
+    "sha256": "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8",
+    "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q8_0.gguf",
+    "optional": true
   }
 ]

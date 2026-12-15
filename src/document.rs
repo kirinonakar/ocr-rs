@@ -1,3 +1,4 @@
+use crate::translate::Target;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -240,6 +241,9 @@ pub struct Document {
     pub dpi: u32,
     pub model: &'static str,
     pub backend: String,
+    /// Target language when the recognized text was translated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translated: Option<Target>,
     pub pages: Vec<Page>,
 }
 

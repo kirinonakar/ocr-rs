@@ -6,6 +6,7 @@ use ocr_rs::{
     export,
     inference::{Device, Mode},
     source::DEFAULT_DPI,
+    translate::{Session, Target},
 };
 use std::{io::Write, path::PathBuf};
 
@@ -32,6 +33,9 @@ pub struct Ocr {
     /// Maximum output tokens per region
     #[arg(long, default_value_t = 4096)]
     max_tokens: usize,
+    /// Target language in natural language, e.g. Korean or japanese
+    #[arg(long, value_name = "LANGUAGE", num_args = 0..=1, default_missing_value = "Korean")]
+    translate: Option<Target>,
     /// Output formats, comma-separated (e.g. md,html,pdf)
     #[arg(short = 'f', long = "format", value_enum, value_delimiter = ',')]
     formats: Vec<Format>,
@@ -108,8 +112,13 @@ impl Ocr {
             skip_pdf_text: self.skip_pdf_text,
             max_tokens: self.max_tokens,
             pages: self.pages,
+            translate: self.translate,
         };
         let mut engine = settings.load(assets, control)?;
+        let mut translation = settings
+            .translate
+            .as_ref()
+            .map(|_| Session::new(assets, self.device));
         let mut failures = 0;
         let mut clipboard = Vec::new();
         let mut out = std::io::stdout().lock();
@@ -121,7 +130,7 @@ impl Ocr {
                 jobs.len(),
                 job.path.display()
             ));
-            let doc = match job.run(&mut engine, &settings, control, |p| {
+            let doc = match job.run(&mut engine, &settings, translation.as_mut(), control, |p| {
                 for warning in &p.warnings {
                     eprintln!("Warning · page {} · {warning}", p.number);
                 }

@@ -56,6 +56,8 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
         r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'sha256-{digest}'"><title>{title} · ocr-rs</title>{css}</head><body><main>"#
     )?;
     let math = LatexToMathML::new(MathCoreConfig::default(), vec![]).ok();
+    // Translated text is horizontal, so vertical page columns are reflowed.
+    let translated = doc.translated.is_some();
     for page in &doc.pages {
         control.check()?;
         control.status(message!(
@@ -80,7 +82,7 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
                     l.text.contains("\\(") || l.text.contains("\\[") || l.text.contains('$')
                 });
             if let Some(table) = &block.table {
-                write_table(block, table, &pos, math.as_ref(), out)?;
+                write_table(block, table, &pos, math.as_ref(), !translated, out)?;
                 continue;
             }
             let tag = block.html_tag();
@@ -97,9 +99,11 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
                     bar.color
                 )?;
             }
-            for span in &block.lines {
-                if !mixed(span, block.quad, block.is_formula(), math.as_ref(), out)? {
-                    write_line(span, block.quad, out)?;
+            let reflowed = translated.then(|| reflow(block)).flatten();
+            let formula = reflowed.is_none() && block.is_formula();
+            for span in reflowed.as_deref().unwrap_or(&block.lines) {
+                if !mixed(span, block.quad, formula, math.as_ref(), out)? {
+                    write_line(span, block.quad, !translated, out)?;
                 }
             }
             writeln!(out, "</{tag}>")?;
@@ -178,7 +182,33 @@ fn placement(q: Quad, parent: Quad) -> String {
     )
 }
 
-fn write_line(line: &Line, parent: Quad, out: &mut impl Write) -> Result<()> {
+/// Translated vertical columns become horizontal rows inside the same block,
+/// because the translated text is written horizontally.
+fn reflow(block: &Block) -> Option<Vec<Line>> {
+    let vertical = |line: &Line| {
+        let (w, h) = line.quad.dimensions();
+        h > w * 1.7 && line.text.chars().count() > 1
+    };
+    if block.lines.is_empty() || (block.kind != "vertical_text" && !block.lines.iter().all(vertical))
+    {
+        return None;
+    }
+    let count = block.lines.len() as f32;
+    Some(
+        block
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| Line {
+                text: line.text.clone(),
+                quad: block.quad.map(Quad::rect(0., i as f32 / count, 1., 1. / count)),
+                estimated: true,
+            })
+            .collect(),
+    )
+}
+
+fn write_line(line: &Line, parent: Quad, vertical: bool, out: &mut impl Write) -> Result<()> {
     let quad = line.quad;
     if !quad.valid() || line.text.is_empty() {
         return Ok(());
@@ -195,7 +225,7 @@ fn write_line(line: &Line, parent: Quad, out: &mut impl Write) -> Result<()> {
         out,
         r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="{pos}" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none">"#
     )?;
-    if height > width * 1.7 && line.text.chars().count() > 1 {
+    if vertical && height > width * 1.7 && line.text.chars().count() > 1 {
         write!(
             out,
             r#"<text x="{:.2}" y="0" style="writing-mode:vertical-rl" font-size="{width:.3}" textLength="{height:.3}" lengthAdjust="spacingAndGlyphs">{value}</text>"#,
@@ -226,6 +256,7 @@ fn write_table(
     grid: &Table,
     pos: &str,
     math: Option<&LatexToMathML>,
+    vertical: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     write!(out, r#"<table style="{pos}"><colgroup>"#)?;
@@ -261,7 +292,7 @@ fn write_table(
             let cell = block.quad.map(grid.bounds(c));
             for line in block.lines.iter().skip(c.first_line).take(c.line_count) {
                 if !mixed(line, cell, false, math, out)? {
-                    write_line(line, cell, out)?;
+                    write_line(line, cell, vertical, out)?;
                 }
             }
             write!(out, "</{tag}>")?;
