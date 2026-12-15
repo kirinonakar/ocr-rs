@@ -9,7 +9,10 @@ use std::io::Write;
 
 // Fit MathML after the browser has selected its actual math and CJK fonts.
 // The CSP authorizes only this fixed, data-independent script.
-const FIT: &str = r#"document.fonts.ready.then(()=>{for(const e of document.querySelectorAll('.equation>span')){const p=e.parentElement;const k=Math.min(1,p.clientWidth/Math.max(1,e.scrollWidth),p.clientHeight/Math.max(1,e.scrollHeight));e.style.transform='scale('+k+')'}})"#;
+const FIT: &str = r#"document.fonts.ready.then(()=>{for(const e of document.querySelectorAll('.equation>span')){const p=e.parentElement;const k=Math.min(1,p.clientWidth/Math.max(1,e.scrollWidth),p.clientHeight/Math.max(1,e.scrollHeight));e.style.transform='scale('+k+')'}for(const m of document.querySelectorAll('.merged')){let f=parseFloat(m.style.fontSize)||16;for(let i=0;i<80&&(m.scrollHeight>m.clientHeight+1||m.scrollWidth>m.clientWidth+1);i++){f*=0.95;m.style.fontSize=f+'px'}}})"#;
+
+/// Minimum characters per line for merged (translated) vertical text.
+const MERGED_COLUMNS: f32 = 4.;
 
 fn escape(s: &str) -> String {
     crate::inline::escape(s)
@@ -76,11 +79,20 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
             if !block.quad.valid() {
                 continue;
             }
-            let pos = placement(block.quad, frame);
+            let merged = translated.then(|| merged_text(block)).flatten();
+            // Merged vertical text is horizontal, so a narrow column block is
+            // widened until several characters fit on one line.
+            let quad = match &merged {
+                Some(_) => widened(block, frame),
+                None => block.quad,
+            };
+            let pos = placement(quad, frame);
             fit |= block.is_formula()
                 || block.lines.iter().any(|l| {
                     l.text.contains("\\(") || l.text.contains("\\[") || l.text.contains('$')
                 });
+            // Merged text may still need a smaller size after real fonts load.
+            fit |= merged.is_some();
             if let Some(table) = &block.table {
                 write_table(block, table, &pos, math.as_ref(), !translated, out)?;
                 continue;
@@ -99,8 +111,8 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
                     bar.color
                 )?;
             }
-            if let Some(text) = translated.then(|| merged_text(block)).flatten() {
-                write_merged(&text, block.quad, out)?;
+            if let Some(text) = merged {
+                write_merged(&text, quad, out)?;
             } else {
                 for span in &block.lines {
                     if !mixed(span, block.quad, block.is_formula(), math.as_ref(), out)? {
@@ -202,6 +214,24 @@ fn merged_text(block: &Block) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+/// A vertical block has one narrow column per line, so a two-column block fits
+/// only two horizontal characters per line. Widen it to at least a few columns
+/// while staying inside the page.
+fn widened(block: &Block, frame: Quad) -> Quad {
+    let [left, top, right, bottom] = block.quad.bounds();
+    let columns = block.lines.len().max(1) as f32;
+    let width = right - left;
+    let wanted = (width / columns * MERGED_COLUMNS).max(width);
+    if wanted <= width + 0.5 {
+        return block.quad;
+    }
+    let [frame_left, _, frame_right, _] = frame.bounds();
+    let width = wanted.min(frame_right - frame_left);
+    let center = (left + right) * 0.5;
+    let left = (center - width * 0.5).clamp(frame_left, (frame_right - width).max(frame_left));
+    Quad::rect(left, top, width, bottom - top)
+}
+
 /// Draw a translated passage as one wrapped horizontal paragraph filling the
 /// block area, merging the former vertical columns into a single region.
 fn write_merged(text: &str, quad: Quad, out: &mut impl Write) -> Result<()> {
@@ -214,12 +244,12 @@ fn write_merged(text: &str, quad: Quad, out: &mut impl Write) -> Result<()> {
     if w <= 0. || h <= 0. {
         return Ok(());
     }
-    // Largest size whose wrapped lines are estimated to fit the block area.
-    let chars = text.chars().count().max(1) as f32;
-    let size = (w * h / (1.3 * chars)).sqrt().clamp(5., h);
+    // Fit the wrapped text into the block; the browser script fine-tunes it
+    // once the real fonts are available.
+    let size = crate::inline::fit_size(text, w, h, 1.3);
     write!(
         out,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="left:0%;top:0%;width:100%;height:100%" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.3;font-size:{size:.3}px">{}</div></foreignObject></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="left:0%;top:0%;width:100%;height:100%" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" class="merged" style="width:100%;height:100%;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.3;font-size:{size:.3}px">{}</div></foreignObject></svg>"#,
         escape(text)
     )?;
     writeln!(out)?;

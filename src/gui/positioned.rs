@@ -7,10 +7,10 @@ use super::{
     state::{Action, Workspace},
 };
 use gpui::{
-    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, canvas, div, point,
-    prelude::*, px, rgb, rgba,
+    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, canvas, div, img,
+    point, prelude::*, px, rgb, rgba,
 };
-use ocr_rs::{Line, Quad};
+use ocr_rs::{Block, Line, Quad};
 
 struct Span {
     text: SharedString,
@@ -66,9 +66,64 @@ impl Span {
 }
 const INK_ON_PAPER: u32 = 0x152339;
 
-fn spans_for(line: &Line, bold: bool, spans: &mut Vec<Span>) {
+/// Minimum characters per line for merged (translated) vertical text.
+const MERGED_COLUMNS: f32 = 4.;
+
+/// Vertical columns are merged into one passage when the text was translated,
+/// matching the exported HTML.
+fn merged_vertical(block: &Block) -> Option<String> {
+    let vertical = |line: &Line| {
+        let (w, h) = line.quad.dimensions();
+        h > w * 1.7 && line.text.chars().count() > 1
+    };
+    let merged = block.kind == "vertical_text"
+        || (block.kind != "chart"
+            && block.lines.len() > 1
+            && block.lines.iter().all(vertical));
+    if !merged {
+        return None;
+    }
+    let text = block.text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// A vertical block has one narrow column per line, so a two-column block fits
+/// only two horizontal characters per line. Widen it to at least a few columns
+/// while staying inside the page.
+fn widened(block: &Block, frame: Quad) -> Quad {
+    let [left, top, right, bottom] = block.quad.bounds();
+    let columns = block.lines.len().max(1) as f32;
+    let width = right - left;
+    let wanted = (width / columns * MERGED_COLUMNS).max(width);
+    if wanted <= width + 0.5 {
+        return block.quad;
+    }
+    let [frame_left, _, frame_right, _] = frame.bounds();
+    let width = wanted.min(frame_right - frame_left);
+    let center = (left + right) * 0.5;
+    let left = (center - width * 0.5).clamp(frame_left, (frame_right - width).max(frame_left));
+    Quad::rect(left, top, width, bottom - top)
+}
+
+/// Wrapped horizontal text filling the widened area of a merged block.
+fn merged_label(text: &str, quad: Quad, sx: f32, sy: f32) -> Div {
+    let [left, top, right, bottom] = quad.bounds();
+    let (w, h) = (right - left, bottom - top);
+    // Fit the wrapped text so the merged passage never clips.
+    let size = ocr_rs::inline::fit_size(text, w, h, 1.3) * 0.98 * sy;
+    label(text, size, INK_ON_PAPER)
+        .absolute()
+        .left(px(left * sx))
+        .top(px(top * sy))
+        .w(px(w * sx))
+        .h(px(h * sy))
+        .overflow_hidden()
+        .line_height(px(size * 1.3))
+}
+
+fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
     let (w, h) = line.quad.dimensions();
-    if h > w * 1.7 && line.text.chars().count() > 1 {
+    if vertical && h > w * 1.7 && line.text.chars().count() > 1 {
         for (_, c, q) in line.characters() {
             if !c.is_whitespace() && !c.is_control() {
                 spans.push(Span {
@@ -198,11 +253,16 @@ fn rect(q: Quad, sx: f32, sy: f32) -> Div {
 impl Workspace {
     pub fn positioned(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let pal = self.ui.theme.palette();
+        let translated = self
+            .current()
+            .and_then(|entry| entry.doc.as_ref())
+            .is_some_and(|doc| doc.translated.is_some());
         let Some(page) = self.page() else {
             return div();
         };
         let (vw, vh) = ((width - 40.).max(10.), (height - 40.).max(10.));
         let (sw, sh) = (page.width as f32, page.height as f32);
+        let frame = Quad::rect(0., 0., sw, sh);
         let scale = if self.zoom == 0 {
             (vw / sw).min(vh / sh).min(1.)
         } else {
@@ -215,6 +275,7 @@ impl Workspace {
             ((sw * scale).round().max(1.), (sh * scale).round().max(1.))
         };
         let (sx, sy) = (w / sw, h / sh);
+        let background = self.html_background && self.preview.is_some();
         let mut paper = div()
             .relative()
             .flex_none()
@@ -223,16 +284,41 @@ impl Workspace {
             .overflow_hidden()
             .bg(rgb(0xffffff))
             .shadow_md();
+        // The original page raster sits under the positioned text and can be
+        // hidden from the results header.
+        if background && let Some(preview) = &self.preview {
+            paper = paper.child(
+                img(preview.image.clone())
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(px(w))
+                    .h(px(h))
+                    .object_fit(gpui::ObjectFit::Fill),
+            );
+        }
         let mut spans = Vec::new();
         let mut clicks = Vec::new();
         for (index, block) in page.blocks.iter().enumerate() {
-            let [x, y, r, b] = block.quad.bounds();
+            let merged = translated.then(|| merged_vertical(block)).flatten();
+            // Merged vertical text is horizontal, so a narrow column block is
+            // widened until several characters fit on one line.
+            let quad = match &merged {
+                Some(_) => widened(block, frame),
+                None => block.quad,
+            };
+            let [x, y, r, b] = quad.bounds();
+            // Over the original raster, mask the region so the recognized text
+            // stays readable instead of mixing with the scanned glyphs.
+            if background {
+                paper = paper.child(rect(quad, sx, sy).bg(rgb(0xffffff)));
+            }
             for bar in &block.bars {
                 paper = paper.child(rect(bar.quad, sx, sy).bg(rgb(bar.color)));
             }
             if self.selected_block == Some(index) {
                 paper = paper.child(
-                    rect(block.quad, sx, sy)
+                    rect(quad, sx, sy)
                         .bg(rgba(0x1779ff19))
                         .border_1()
                         .border_color(rgb(0x5c98ee)),
@@ -252,7 +338,9 @@ impl Workspace {
                 .h(px((b - y) * sy))
                 .hover(|d| d.bg(rgba(0x287aff17))),
             );
-            if let Some(grid) = &block.table {
+            if let Some(text) = merged {
+                paper = paper.child(merged_label(&text, quad, sx, sy));
+            } else if let Some(grid) = &block.table {
                 for cell in &grid.cells {
                     let bounds = block.quad.map(grid.bounds(cell));
                     paper =
@@ -263,11 +351,16 @@ impl Workspace {
                         .skip(cell.first_line)
                         .take(cell.line_count)
                     {
-                        if line.quad.bounds()[1] < bounds.bounds()[1] {
+                        if !background && line.quad.bounds()[1] < bounds.bounds()[1] {
                             paper = paper.child(rect(line.quad, sx, sy).bg(rgb(0xffffff)));
                         }
                         if !math_line(&mut paper, line, false, sx, sy) {
-                            spans_for(line, cell.row == 0 && grid.cells.len() > 1, &mut spans);
+                            spans_for(
+                                line,
+                                cell.row == 0 && grid.cells.len() > 1,
+                                !translated,
+                                &mut spans,
+                            );
                         }
                     }
                 }
@@ -275,7 +368,7 @@ impl Workspace {
                 let bold = matches!(block.html_tag(), "h1" | "h2");
                 for line in &block.lines {
                     if !math_line(&mut paper, line, block.is_formula(), sx, sy) {
-                        spans_for(line, bold, &mut spans);
+                        spans_for(line, bold, !translated, &mut spans);
                     }
                 }
             }

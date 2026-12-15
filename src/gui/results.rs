@@ -376,6 +376,44 @@ impl Workspace {
                         }),
                     ),
             )
+            .when(self.tab == Tab::Html && has_page, |d| {
+                d.child(
+                    press("html-image", Action::HtmlBackground, true, cx)
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .hover(move |d| d.bg(rgb(pal.pale)))
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(rgb(if self.html_background {
+                                    pal.accent
+                                } else {
+                                    pal.divider
+                                }))
+                                .when(self.html_background, |d| {
+                                    d.bg(rgb(pal.accent))
+                                        .child(icon(Icon::Check, 11., 0xffffff))
+                                }),
+                        )
+                        .child(label(
+                            if narrow {
+                                ""
+                            } else {
+                                tr("원본 이미지", "Original image")
+                            },
+                            12.,
+                            pal.secondary,
+                        )),
+                )
+            })
             .child(
                 button(
                     pal,

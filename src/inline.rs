@@ -7,6 +7,7 @@
 
 use regex::Regex;
 use std::sync::LazyLock;
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Piece<'a> {
@@ -140,9 +141,64 @@ pub fn plain(s: &str) -> String {
     pieces(s).into_iter().map(Piece::text).collect()
 }
 
+/// Approximate advance of one character in em. Wide glyphs are full width and
+/// narrow glyphs are given a little extra room over proportional fonts.
+fn em_width(c: char) -> f32 {
+    if c.is_whitespace() {
+        return 0.32;
+    }
+    if c.is_control() {
+        return 0.;
+    }
+    match c.width() {
+        Some(2) => 1.0,
+        _ => 0.56,
+    }
+}
+
+/// Largest font size whose wrapped text stays inside the box. The width is
+/// reduced to leave room for word wrapping and whole lines are counted, so the
+/// estimate errs on the side of fitting instead of clipping.
+pub fn fit_size(text: &str, width: f32, height: f32, line_height: f32) -> f32 {
+    if width <= 0. || height <= 0. {
+        return 0.;
+    }
+    let runs: Vec<f32> = text
+        .split('\n')
+        .map(|line| line.chars().map(em_width).sum())
+        .collect();
+    if runs.iter().all(|w| *w <= 0.) || line_height <= 0. {
+        return height.min(width).max(1.);
+    }
+    let capacity = width * 0.92;
+    let mut size = height.min(width).max(1.);
+    for _ in 0..80 {
+        let per_line = (capacity / size).max(0.01);
+        let lines: f32 = runs.iter().map(|w| (w / per_line).ceil().max(1.)).sum();
+        if lines * line_height * size <= height + 0.01 {
+            break;
+        }
+        size *= 0.94;
+    }
+    size.min(height).max(1.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_size_stays_inside_the_box() {
+        let text = "Korean 문장과 Japanese テキスト ".repeat(6);
+        let (w, h) = (220., 130.);
+        let size = fit_size(&text, w, h, 1.3);
+        assert!(size > 1. && size <= h);
+        let total: f32 = text.chars().map(em_width).sum();
+        let lines = (total / (w * 0.92 / size)).ceil();
+        assert!(lines * 1.3 * size <= h + 0.01);
+        let blank = fit_size("   ", w, h, 1.3);
+        assert!(blank > 1. && blank <= h);
+    }
 
     #[test]
     fn splits_raw_and_escaped_tags() {

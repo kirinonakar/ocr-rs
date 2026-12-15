@@ -101,6 +101,7 @@ pub enum Action {
     ClearRecent,
     SkipPdfText,
     Translate(Option<usize>),
+    HtmlBackground,
     View(Tab),
     SelectBlock(usize, bool),
     ClearBlock,
@@ -197,6 +198,8 @@ pub struct Workspace {
     pub formats: Vec<Format>,
     pub boxes: Boxes,
     pub tab: Tab,
+    /// Show the original page raster under the positioned HTML preview.
+    pub html_background: bool,
     pub interaction: Interaction,
     pub preview: Option<Preview>,
     pub preview_error: Option<String>,
@@ -291,6 +294,7 @@ impl Workspace {
             formats: vec![Format::Md, Format::Pdf],
             boxes: Boxes::Lines,
             tab: Tab::Html,
+            html_background: true,
             interaction: Interaction::default(),
             preview: None,
             preview_error: None,
@@ -968,6 +972,7 @@ impl Workspace {
                 self.repreview(cx);
             }
             Boxes(b) => self.boxes = b,
+            HtmlBackground => self.html_background = !self.html_background,
             Fit => {
                 self.zoom = 0;
                 self.preview_scroll.set_offset(point(px(0.), px(0.)));
