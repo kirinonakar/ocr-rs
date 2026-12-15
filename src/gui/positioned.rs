@@ -143,7 +143,7 @@ const MERGED_COLUMNS: f32 = 4.;
 
 /// Vertical columns are merged into one passage when the text was translated,
 /// matching the exported HTML.
-fn merged_vertical(block: &Block) -> Option<String> {
+pub(super) fn merged_vertical(block: &Block) -> Option<String> {
     let vertical = |line: &Line| {
         let (w, h) = line.quad.dimensions();
         h > w * 1.7 && line.text.chars().count() > 1
@@ -162,7 +162,7 @@ fn merged_vertical(block: &Block) -> Option<String> {
 /// A vertical block has one narrow column per line, so a two-column block fits
 /// only two horizontal characters per line. Widen it to at least a few columns
 /// while staying inside the page.
-fn widened(block: &Block, frame: Quad) -> Quad {
+pub(super) fn widened(block: &Block, frame: Quad) -> Quad {
     let [left, top, right, bottom] = block.quad.bounds();
     let columns = block.lines.len().max(1) as f32;
     let width = right - left;

@@ -3,6 +3,7 @@ mod components;
 mod editor;
 mod interaction;
 mod menus;
+mod png;
 mod positioned;
 mod preferences;
 mod preview;

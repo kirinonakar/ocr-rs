@@ -10,7 +10,7 @@ use ocr_rs::locale::Language;
 use ocr_rs::locale::tr;
 use ocr_rs::{
     Assets, Control, Document, Format, Page,
-    batch::Settings,
+    batch::{ARCHIVES, Settings},
     export,
     inference::{Device, Mode},
     source::EXTENSIONS,
@@ -92,6 +92,7 @@ pub enum Action {
     Zoom(i32),
     Fit,
     Save(Format),
+    SavePng,
     Include(Format),
     Copy,
     CopyBlock(usize),
@@ -1023,7 +1024,7 @@ impl Workspace {
                 }
                 self.menu = Some(super::state::Menu::Batch);
             }
-            Save(_) if !busy => self.pick(action, window, cx),
+            Save(_) | SavePng if !busy => self.pick(action, window, cx),
             _ => {}
         }
         cx.notify();
@@ -1038,12 +1039,18 @@ impl Workspace {
         self.picking = true;
         cx.spawn(async move |this, cx| {
             let files = match action {
-                Action::Open => dialog
-                    .set_title(tr("PDF 및 이미지 열기", "Open PDFs and images"))
-                    .add_filter(tr("PDF 및 이미지", "PDFs and images"), EXTENSIONS)
-                    .pick_files()
-                    .await
-                    .unwrap_or_default(),
+                Action::Open => {
+                    let filter: Vec<&str> = EXTENSIONS.iter().chain(ARCHIVES).copied().collect();
+                    dialog
+                        .set_title(tr(
+                            "PDF, 이미지 및 ZIP 열기",
+                            "Open PDFs, images and ZIPs",
+                        ))
+                        .add_filter(tr("PDF, 이미지 및 ZIP", "PDFs, images and ZIPs"), &filter)
+                        .pick_files()
+                        .await
+                        .unwrap_or_default()
+                }
                 Action::Save(f) => {
                     if let Some(doc) = &doc {
                         let name = format!(
@@ -1053,6 +1060,23 @@ impl Workspace {
                         );
                         dialog
                             .add_filter(f.ext(), &[f.ext()])
+                            .set_file_name(name)
+                            .save_file()
+                            .await
+                            .into_iter()
+                            .collect()
+                    } else {
+                        vec![]
+                    }
+                }
+                Action::SavePng => {
+                    if let Some(doc) = &doc {
+                        let name = format!(
+                            "{}.ocr.png",
+                            doc.source.file_stem().unwrap_or_default().to_string_lossy()
+                        );
+                        dialog
+                            .add_filter(tr("PNG 이미지", "PNG image"), &["png"])
                             .set_file_name(name)
                             .save_file()
                             .await
@@ -1097,6 +1121,25 @@ impl Workspace {
                                     path.set_extension(f.ext());
                                 }
                                 s.launch(Work::Save(doc, f, path), tr("저장 중", "Saving…"));
+                            }
+                        }
+                        Action::SavePng => {
+                            if let Some(doc) = doc {
+                                if path.extension().is_none() {
+                                    path.set_extension("png");
+                                }
+                                let number = s.current().map_or(1, |e| e.number);
+                                let family = s.output_font().family.to_string();
+                                s.launch(
+                                    Work::SavePng {
+                                        doc,
+                                        number,
+                                        path,
+                                        family,
+                                        background: s.html_background,
+                                    },
+                                    tr("저장 중", "Saving…"),
+                                );
                             }
                         }
                         _ => s.discover(paths, cx),

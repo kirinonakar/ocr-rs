@@ -8,11 +8,16 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    fmt::Write as _,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
+use zip::ZipArchive;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -99,6 +104,117 @@ fn key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
+/// Archive extensions accepted as inputs. Contained documents are extracted
+/// and recognized together with any other input.
+pub const ARCHIVES: &[&str] = &["zip"];
+
+fn archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|s| ARCHIVES.iter().any(|ext| s.eq_ignore_ascii_case(ext)))
+}
+
+/// Extract every supported member of an archive into a cache folder keyed by
+/// the archive's path, size and modification time. Reopening the same archive
+/// reuses the same files instead of adding duplicates to the queue.
+fn unpack(path: &Path) -> Result<Vec<PathBuf>> {
+    let meta = fs::metadata(path)?;
+    let mut digest = Sha256::new();
+    digest.update(path.to_string_lossy().as_bytes());
+    digest.update(meta.len().to_le_bytes());
+    if let Ok(time) = meta.modified()
+        && let Ok(since) = time.duration_since(std::time::UNIX_EPOCH)
+    {
+        digest.update(since.as_nanos().to_le_bytes());
+    }
+    let mut hash = String::new();
+    for byte in digest.finalize() {
+        write!(&mut hash, "{byte:02x}")?;
+    }
+    let dir = std::env::temp_dir()
+        .join("ocr-rs")
+        .join("archives")
+        .join(&hash[..16]);
+    if !dir.join(".complete").is_file() {
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        let mut zip = ZipArchive::new(File::open(path)?).with_context(|| {
+            message!(
+                "압축 파일 열기 실패 · {}",
+                "Cannot open archive · {}",
+                path.display()
+            )
+        })?;
+        for i in 0..zip.len() {
+            let mut member = zip.by_index(i)?;
+            // Directories, symlinks and paths that escape the folder are skipped.
+            let Some(relative) = member.enclosed_name().filter(|_| member.is_file()) else {
+                continue;
+            };
+            // macOS resource forks share extensions but hold no documents.
+            let name = relative.to_string_lossy();
+            if !source::supported(&relative)
+                || name.split(['/', '\\']).any(|part| part == "__MACOSX")
+            {
+                continue;
+            }
+            let file_name = relative.file_name().unwrap_or_default().to_string_lossy();
+            if file_name.starts_with("._") {
+                continue;
+            }
+            let mut out = File::create(unique(&dir, &file_name))?;
+            io::copy(&mut member, &mut out).with_context(|| {
+                message!(
+                    "압축 해제 실패 · {}",
+                    "Cannot extract · {}",
+                    relative.display()
+                )
+            })?;
+        }
+        File::create(dir.join(".complete"))?;
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.is_file() && source::supported(&path)).then_some(path)
+        })
+        .collect();
+    files.sort_by(|a, b| key(a).cmp(&key(b)));
+    ensure!(
+        !files.is_empty(),
+        message!(
+            "압축 파일에 PDF 또는 이미지가 없습니다 · {}",
+            "The archive contains no PDFs or images · {}",
+            path.display()
+        )
+    );
+    Ok(files)
+}
+
+/// Keep member names readable while preventing collisions between folders.
+fn unique(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().map(|e| e.to_string_lossy().into_owned());
+    for suffix in 2.. {
+        let name = match &extension {
+            Some(ext) => format!("{stem} ({suffix}).{ext}"),
+            None => format!("{stem} ({suffix})"),
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
@@ -113,12 +229,26 @@ pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
             {
                 let entry = entry?;
                 let p = entry.path();
-                if entry.file_type().is_file()
-                    && source::supported(p)
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if archive(p) {
+                    for member in unpack(p)? {
+                        if seen.insert(key(&member)) {
+                            files.push(member);
+                        }
+                    }
+                } else if source::supported(p)
                     && !key(p).ends_with(".ocr.pdf")
                     && seen.insert(key(p))
                 {
                     files.push(p.to_owned());
+                }
+            }
+        } else if archive(&input) {
+            for member in unpack(&input)? {
+                if seen.insert(key(&member)) {
+                    files.push(member);
                 }
             }
         } else if seen.insert(key(&input)) {
@@ -210,5 +340,32 @@ mod tests {
         let paths = vec![tmp.path().to_path_buf(), tmp.path().join("c.png")];
         assert_eq!(collect(&paths, false).unwrap().len(), 2);
         assert_eq!(collect(&paths, true).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn archives_expand_supported_members_once() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("bundle.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        for (name, data) in [
+            ("docs/a.pdf", b"%PDF-".as_slice()),
+            ("docs/b.PNG", b"png".as_slice()),
+            ("notes.txt", b"text".as_slice()),
+            ("../escape.png", b"x".as_slice()),
+        ] {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+        let files = collect(&[archive.clone()], false).unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.pdf", "b.PNG"]);
+        assert_eq!(collect(&[archive], false).unwrap(), files);
     }
 }

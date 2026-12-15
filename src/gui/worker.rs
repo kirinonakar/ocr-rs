@@ -140,6 +140,13 @@ pub enum Work {
         settings: Settings,
     },
     Save(Arc<Document>, Format, PathBuf),
+    SavePng {
+        doc: Arc<Document>,
+        number: usize,
+        path: PathBuf,
+        family: String,
+        background: bool,
+    },
 }
 
 enum Command {
@@ -257,7 +264,10 @@ impl ModelWorker {
             let _ = reporter.send(Event::Status(msg));
         });
         let worker = control.clone();
-        if matches!(task, Work::Discover(_) | Work::Install(_) | Work::Save(..)) {
+        if matches!(
+            task,
+            Work::Discover(_) | Work::Install(_) | Work::Save(..) | Work::SavePng { .. }
+        ) {
             // File I/O remains available while weights are loading.
             std::thread::Builder::new()
                 .name("ocr-rs-io".into())
@@ -311,6 +321,16 @@ impl Work {
             }
             Work::Save(doc, format, path) => {
                 let path = export::save(&doc, format, &path, true, control)?;
+                Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
+            }
+            Work::SavePng {
+                doc,
+                number,
+                path,
+                family,
+                background,
+            } => {
+                super::png::write(&doc, number, &path, &family, background, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
             Work::Correct {

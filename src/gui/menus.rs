@@ -385,7 +385,19 @@ impl Workspace {
                         12.,
                         pal.muted,
                     ))
-                })),
+                }))
+                .child(group(pal, tr("현재 페이지", "Current page")))
+                .child(
+                    item(
+                        pal,
+                        Action::SavePng,
+                        tr("HTML 미리보기 PNG", "HTML preview PNG"),
+                        Icon::Bitmap,
+                        false,
+                        cx,
+                    )
+                    .child(label(".png", 12., pal.muted)),
+                ),
             Menu::Run => {
                 let page = self.current().map_or(1, |e| e.number);
                 base.right(px(15.))

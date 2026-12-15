@@ -151,8 +151,8 @@ impl Workspace {
                     .child(
                         label(
                             tr(
-                                "PDF 또는 이미지를 끌어 놓으세요",
-                                "Drop PDFs or images here",
+                                "PDF, 이미지 또는 ZIP을 끌어 놓으세요",
+                                "Drop PDFs, images or ZIPs here",
                             ),
                             20.,
                             pal.ink,
@@ -163,8 +163,8 @@ impl Workspace {
                     .child(
                         label(
                             tr(
-                                "여러 파일과 폴더를 한 번에 추가할 수 있습니다",
-                                "Add multiple files or folders at once.",
+                                "여러 파일, 폴더, ZIP을 한 번에 추가할 수 있습니다",
+                                "Add multiple files, folders or ZIPs at once.",
                             ),
                             14.,
                             pal.muted,
