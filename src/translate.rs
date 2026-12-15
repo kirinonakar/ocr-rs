@@ -6,7 +6,7 @@ use crate::inference::Device;
 use crate::inference::ffi::{Api, Ptr, c_path};
 use crate::locale::tr;
 use crate::message;
-use crate::{Assets, Block, Control, Document};
+use crate::{Assets, Block, Control, Document, Line, Page};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, ffi::CString, ptr, str::FromStr};
@@ -391,6 +391,47 @@ impl Translator {
         }
         Ok(())
     }
+
+    /// Translate one page. With `original`, only blocks whose content changed
+    /// are translated, so already translated text is never translated twice.
+    pub fn page(
+        &mut self,
+        page: &mut Page,
+        original: Option<&Page>,
+        target: &Target,
+        control: &Control,
+    ) -> Result<()> {
+        let total = page.blocks.len();
+        let mut done = 0;
+        for block in &mut page.blocks {
+            control.check()?;
+            done += 1;
+            if let Some(original) = original
+                && unchanged(block, &original.blocks)
+            {
+                continue;
+            }
+            control.status(message!(
+                "번역 중 · {done}/{total} · {target}",
+                "Translating · {done}/{total} · {target}"
+            ));
+            translate_block(self, block, target, control)?;
+        }
+        Ok(())
+    }
+}
+
+/// True when the block still matches the previously recognized page content.
+fn unchanged(block: &Block, original: &[Block]) -> bool {
+    original.iter().any(|o| {
+        o.text == block.text
+            && o.quad == block.quad
+            && o.lines.len() == block.lines.len()
+            && o.lines
+                .iter()
+                .zip(&block.lines)
+                .all(|(a, b)| a.text == b.text)
+    })
 }
 
 fn translate_block(
@@ -402,6 +443,66 @@ fn translate_block(
     if block.is_formula() {
         return Ok(());
     }
+    if block.table.is_some() {
+        return translate_cells(translator, block, target, control);
+    }
+    if block.kind == "chart" {
+        return translate_labels(translator, block, target, control);
+    }
+    translate_region(translator, block, target, control)
+}
+
+/// One request carries the whole region so the model keeps the context of the
+/// passage, then the result is fitted back onto the recognized line boxes.
+fn translate_region(
+    translator: &mut Translator,
+    block: &mut Block,
+    target: &Target,
+    control: &Control,
+) -> Result<()> {
+    let original = if block.kind == "vertical_text" {
+        // Vertical columns break sentences mid-line, so join them directly.
+        block
+            .lines
+            .iter()
+            .map(|line| line.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("")
+    } else {
+        block.text.trim().to_owned()
+    };
+    if original.is_empty() || !original.chars().any(char::is_alphabetic) {
+        return Ok(());
+    }
+    let translated = translator.text(&original, target, control)?.trim().to_owned();
+    if translated.is_empty() {
+        return Ok(());
+    }
+    if block.lines.len() > 1 {
+        let pieces = split_like(&translated, &block.lines);
+        for (line, text) in block.lines.iter_mut().zip(pieces) {
+            line.text = text;
+        }
+    } else if let Some(line) = block.lines.first_mut() {
+        line.text = translated.clone();
+    }
+    block.text = translated;
+    block.markdown = match block.kind.as_str() {
+        "doc_title" => format!("# {}", block.text),
+        "paragraph_title" => format!("## {}", block.text),
+        _ => block.text.clone(),
+    };
+    Ok(())
+}
+
+/// Chart labels sit in separate boxes, so each label is translated on its own.
+fn translate_labels(
+    translator: &mut Translator,
+    block: &mut Block,
+    target: &Target,
+    control: &Control,
+) -> Result<()> {
     for line in &mut block.lines {
         control.check()?;
         let original = line.text.trim();
@@ -413,12 +514,117 @@ fn translate_block(
             line.text = translated;
         }
     }
-    if block.table.is_some() {
-        refresh_table(block);
-    } else if !block.lines.is_empty() {
+    if !block.lines.is_empty() {
         crate::inference::refine::update_text(block);
     }
     Ok(())
+}
+
+/// Each table cell is one region; merged cells keep their spanning geometry.
+fn translate_cells(
+    translator: &mut Translator,
+    block: &mut Block,
+    target: &Target,
+    control: &Control,
+) -> Result<()> {
+    let Some(table) = &block.table else {
+        return Ok(());
+    };
+    let ranges: Vec<(usize, usize)> = table
+        .cells
+        .iter()
+        .map(|cell| {
+            (
+                cell.first_line.min(block.lines.len()),
+                (cell.first_line + cell.line_count).min(block.lines.len()),
+            )
+        })
+        .collect();
+    for (start, end) in ranges {
+        control.check()?;
+        if start >= end {
+            continue;
+        }
+        let original = block.lines[start..end]
+            .iter()
+            .map(|line| line.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if original.is_empty() || !original.chars().any(char::is_alphabetic) {
+            continue;
+        }
+        let translated = translator.text(&original, target, control)?.trim().to_owned();
+        if translated.is_empty() {
+            continue;
+        }
+        let pieces = split_like(&translated, &block.lines[start..end]);
+        for (line, text) in block.lines[start..end].iter_mut().zip(pieces) {
+            line.text = text;
+        }
+    }
+    refresh_table(block);
+    Ok(())
+}
+
+/// Fit one translated passage onto the existing line boxes. Boundaries follow
+/// whitespace where possible and use character proportions for scripts without
+/// word separators, so the original geometry stays valid.
+fn split_like(text: &str, lines: &[Line]) -> Vec<String> {
+    let count = lines.len();
+    if count <= 1 {
+        return vec![text.to_owned()];
+    }
+    let weights: Vec<usize> = lines
+        .iter()
+        .map(|line| {
+            line.text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+                .max(1)
+        })
+        .collect();
+    let total: usize = weights.iter().sum();
+    let chars: Vec<char> = text.chars().collect();
+    let mut boundaries = Vec::with_capacity(count + 1);
+    boundaries.push(0);
+    let mut prefix = 0usize;
+    for weight in &weights[..count - 1] {
+        prefix += weight;
+        let at = (chars.len() * prefix / total).clamp(*boundaries.last().unwrap(), chars.len());
+        boundaries.push(at);
+    }
+    boundaries.push(chars.len());
+    for i in 1..count {
+        let low = boundaries[i - 1];
+        let high = boundaries[i + 1];
+        let at = boundaries[i];
+        let window = at.saturating_sub(24)..=(at + 24).min(high);
+        let mut best = at;
+        let mut distance = usize::MAX;
+        for candidate in window {
+            if candidate <= low || candidate >= high {
+                continue;
+            }
+            let boundary = candidate == chars.len() || chars[candidate].is_whitespace();
+            if boundary && candidate.abs_diff(at) < distance {
+                distance = candidate.abs_diff(at);
+                best = candidate;
+            }
+        }
+        boundaries[i] = best;
+    }
+    boundaries
+        .windows(2)
+        .map(|pair| {
+            chars[pair[0]..pair[1]]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .collect()
 }
 
 /// Rebuild the table text and Markdown from the translated cell lines.
@@ -634,6 +840,17 @@ impl Session {
         control: &Control,
     ) -> Result<()> {
         self.get(control)?.document(doc, target, control)
+    }
+
+    /// Translate a single page, e.g. after re-recognizing a region or page.
+    pub fn translate_page(
+        &mut self,
+        page: &mut Page,
+        original: Option<&Page>,
+        target: &Target,
+        control: &Control,
+    ) -> Result<()> {
+        self.get(control)?.page(page, original, target, control)
     }
 }
 

@@ -873,6 +873,7 @@ impl Workspace {
                             doc,
                             selection,
                             mode,
+                            settings: self.settings.clone(),
                         },
                         tr("선택 영역 확대 인식 중", "Recognizing enlarged selection"),
                     );

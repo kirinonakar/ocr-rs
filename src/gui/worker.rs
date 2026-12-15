@@ -131,6 +131,7 @@ pub enum Work {
         doc: Arc<Document>,
         selection: Quad,
         mode: Mode,
+        settings: Settings,
     },
     RetryPage {
         index: usize,
@@ -318,9 +319,17 @@ impl Work {
                 doc,
                 selection,
                 mode,
+                settings,
             } => {
                 let engine = engine.context(tr("모델 준비 실패", "Model not ready"))?;
-                let page = engine.correct(&doc, number, selection, mode, control)?;
+                let mut page = engine.correct(&doc, number, selection, mode, control)?;
+                if let Some(target) = &settings.translate {
+                    let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
+                    let session = translation
+                        .get_or_insert_with(|| Session::new(assets, settings.device));
+                    let original = doc.pages.iter().find(|p| p.number == number);
+                    session.translate_page(&mut page, original, target, control)?;
+                }
                 control.check()?;
                 let _ = events.send(Event::Corrected(index, number, page));
                 Ok(tr(
@@ -353,11 +362,17 @@ impl Work {
                     |_| {},
                 )?;
                 control.check()?;
-                let page = result
+                let mut page = result
                     .pages
                     .into_iter()
                     .next()
                     .context(tr("페이지 결과가 없습니다", "No page result"))?;
+                if let Some(target) = &settings.translate {
+                    let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
+                    let session = translation
+                        .get_or_insert_with(|| Session::new(assets, settings.device));
+                    session.translate_page(&mut page, None, target, control)?;
+                }
                 let _ = events.send(Event::Corrected(index, number, page));
                 Ok(tr(
                     "페이지를 다시 인식했습니다 · Ctrl+Z로 취소",

@@ -99,11 +99,13 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
                     bar.color
                 )?;
             }
-            let reflowed = translated.then(|| reflow(block)).flatten();
-            let formula = reflowed.is_none() && block.is_formula();
-            for span in reflowed.as_deref().unwrap_or(&block.lines) {
-                if !mixed(span, block.quad, formula, math.as_ref(), out)? {
-                    write_line(span, block.quad, !translated, out)?;
+            if let Some(text) = translated.then(|| merged_text(block)).flatten() {
+                write_merged(&text, block.quad, out)?;
+            } else {
+                for span in &block.lines {
+                    if !mixed(span, block.quad, block.is_formula(), math.as_ref(), out)? {
+                        write_line(span, block.quad, !translated, out)?;
+                    }
                 }
             }
             writeln!(out, "</{tag}>")?;
@@ -182,30 +184,46 @@ fn placement(q: Quad, parent: Quad) -> String {
     )
 }
 
-/// Translated vertical columns become horizontal rows inside the same block,
-/// because the translated text is written horizontally.
-fn reflow(block: &Block) -> Option<Vec<Line>> {
+/// Vertical columns are merged into one passage when the text was translated,
+/// because translated text is written horizontally.
+fn merged_text(block: &Block) -> Option<String> {
     let vertical = |line: &Line| {
         let (w, h) = line.quad.dimensions();
         h > w * 1.7 && line.text.chars().count() > 1
     };
-    if block.lines.is_empty() || (block.kind != "vertical_text" && !block.lines.iter().all(vertical))
-    {
+    let merged = block.kind == "vertical_text"
+        || (block.kind != "chart"
+            && block.lines.len() > 1
+            && block.lines.iter().all(vertical));
+    if !merged {
         return None;
     }
-    let count = block.lines.len() as f32;
-    Some(
-        block
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(i, line)| Line {
-                text: line.text.clone(),
-                quad: block.quad.map(Quad::rect(0., i as f32 / count, 1., 1. / count)),
-                estimated: true,
-            })
-            .collect(),
-    )
+    let text = block.text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Draw a translated passage as one wrapped horizontal paragraph filling the
+/// block area, merging the former vertical columns into a single region.
+fn write_merged(text: &str, quad: Quad, out: &mut impl Write) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let [left, top, right, bottom] = quad.bounds();
+    let (w, h) = (right - left, bottom - top);
+    if w <= 0. || h <= 0. {
+        return Ok(());
+    }
+    // Largest size whose wrapped lines are estimated to fit the block area.
+    let chars = text.chars().count().max(1) as f32;
+    let size = (w * h / (1.3 * chars)).sqrt().clamp(5., h);
+    write!(
+        out,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="left:0%;top:0%;width:100%;height:100%" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.3;font-size:{size:.3}px">{}</div></foreignObject></svg>"#,
+        escape(text)
+    )?;
+    writeln!(out)?;
+    Ok(())
 }
 
 fn write_line(line: &Line, parent: Quad, vertical: bool, out: &mut impl Write) -> Result<()> {
