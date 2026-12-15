@@ -67,7 +67,7 @@ The model location is resolved from `--model-dir`, then `OCR_RS_HOME`, then the 
 | json | Page sizes, blocks, reading order, quadrilaterals in source pixels from the top left, estimated positions and warnings |
 | txt | Plain text |
 
-Inputs include PDF, PNG, JPEG, WebP, BMP, TIFF and GIF. For multi-frame images the first frame is used. Password-protected PDFs are unsupported. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ.
+Inputs include PDF, PNG, JPEG, WebP, AVIF, BMP, TIFF and GIF. For multi-frame images the first frame is used. Password-protected PDFs are unsupported. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ.
 
 ## MCP
 

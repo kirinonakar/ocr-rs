@@ -204,7 +204,7 @@ impl Workspace {
                     )
                     .child(
                         label(
-                            "PDF   ·   PNG   ·   JPG   ·   WebP   ·   TIFF   ·   BMP   ·   GIF",
+                            "PDF   ·   PNG   ·   JPG   ·   WebP   ·   AVIF   ·   TIFF   ·   BMP   ·   GIF",
                             12.,
                             pal.muted,
                         )

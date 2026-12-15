@@ -33,6 +33,7 @@ gpui_platform = { version = "0.3", optional = true }
 gpui_renderer_wgpu = { version = "0.3", features = ["test-support"], optional = true }
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["bmp","gif","jpeg","png","tiff","webp"] }
+imgalifier-avif = "0.1"
 libloading = "0.9"
 latex-rust = {version = "3.0.3", optional = true}
 pulldown-cmark = {version = "0.13", default-features = false, optional = true}

@@ -22,7 +22,7 @@ use std::{
 };
 
 pub const EXTENSIONS: &[&str] = &[
-    "pdf", "png", "jpg", "jpeg", "jfif", "webp", "bmp", "tif", "tiff", "gif",
+    "pdf", "png", "jpg", "jpeg", "jfif", "webp", "avif", "bmp", "tif", "tiff", "gif",
 ];
 pub const DEFAULT_DPI: u32 = 180;
 
@@ -77,8 +77,10 @@ impl Source {
             );
             Content::Pdf(pdf)
         } else {
-            image::guess_format(&bytes)
-                .context(tr("지원하지 않는 이미지입니다", "Unsupported image format"))?;
+            if !is_avif(&bytes) {
+                image::guess_format(&bytes)
+                    .context(tr("지원하지 않는 이미지입니다", "Unsupported image format"))?;
+            }
             Content::Image(bytes)
         };
         Ok(Self {
@@ -134,6 +136,21 @@ impl Source {
 }
 
 fn decode(bytes: &[u8]) -> Result<RgbImage> {
+    if is_avif(bytes) {
+        let image = imgalifier_avif::decode_avif(bytes)
+            .map_err(|e| anyhow::Error::msg(e.to_string()))
+            .context(tr("AVIF를 열 수 없습니다", "Cannot open AVIF"))?;
+        ensure!(
+            image.width > 0
+                && image.height > 0
+                && image.width as u64 * image.height as u64 <= 100_000_000,
+            tr(
+                "이미지 크기가 너무 큽니다 (최대 1억 픽셀)",
+                "Image exceeds the 100-megapixel limit"
+            )
+        );
+        return Ok(flatten_rgba(image.width, image.height, &image.data));
+    }
     let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()?
         .into_decoder()?;
@@ -157,13 +174,32 @@ fn decode(bytes: &[u8]) -> Result<RgbImage> {
         return Ok(image.into_rgb8());
     }
     let rgba = image.into_rgba8();
-    Ok(RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let p = rgba.get_pixel(x, y);
+    Ok(flatten_rgba(rgba.width(), rgba.height(), rgba.as_raw()))
+}
+
+/// AVIF uses the ISO base media container, so the brand list of the leading
+/// `ftyp` box distinguishes it from the formats `image` handles.
+fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = len.clamp(12, bytes.len()).min(128);
+    bytes[8..end]
+        .chunks(4)
+        .any(|brand| brand == b"avif" || brand == b"avis")
+}
+
+/// Composite straight-alpha RGBA over white, as scalar OCR expects.
+fn flatten_rgba(width: u32, height: u32, rgba: &[u8]) -> RgbImage {
+    RgbImage::from_fn(width, height, |x, y| {
+        let i = ((y * width + x) * 4) as usize;
+        let p = &rgba[i..i + 4];
         let a = p[3] as u32;
         Rgb(std::array::from_fn(|c| {
             ((a * p[c] as u32 + 255 * (255 - a) + 127) / 255) as u8
         }))
-    }))
+    })
 }
 
 fn scale(page: &PdfPage<'_>, dpi: u32) -> Result<f32> {
@@ -350,5 +386,16 @@ mod tests {
         for bad in ["0", "-2", "1,", "2-1", "4", "x", "1-999999999"] {
             assert!(select_pages(Some(bad), 3).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn avif_brands_are_detected() {
+        let mut file = b"\0\0\0\x18ftypavif\0\0\0\0mif1avif".to_vec();
+        assert!(is_avif(&file));
+        file[8..12].copy_from_slice(b"avis");
+        assert!(is_avif(&file));
+        assert!(!is_avif(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(!is_avif(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"));
+        assert!(!is_avif(b"ftyp"));
     }
 }
