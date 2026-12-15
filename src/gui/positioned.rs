@@ -1,5 +1,5 @@
 //! Native counterpart of the exported HTML layout. Only recognition data
-//! is used here. The original raster belongs exclusively to the left pane.
+//! is drawn here, over the optional original raster background.
 use super::{
     components::*,
     interaction::Pane,
@@ -7,8 +7,8 @@ use super::{
     state::{Action, Workspace},
 };
 use gpui::{
-    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, canvas, div, img,
-    point, prelude::*, px, rgb, rgba,
+    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, WrappedLine, canvas,
+    div, img, point, prelude::*, px, rgb, rgba,
 };
 use ocr_rs::{Block, Line, Quad};
 
@@ -64,6 +64,78 @@ impl Span {
         let _ = fitted.paint(at, px(height), TextAlign::Left, None, window, cx);
     }
 }
+
+/// One merged (translated) vertical passage drawn as wrapped horizontal text.
+struct Paragraph {
+    text: SharedString,
+    bounds: [f32; 4],
+}
+
+impl Paragraph {
+    /// Shape the wrapped text with the real font and shrink it until the lines
+    /// fit the block, so a translated passage is never clipped.
+    fn paint(
+        &self,
+        face: gpui::Font,
+        origin: gpui::Point<gpui::Pixels>,
+        sx: f32,
+        sy: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let [x, y, r, b] = self.bounds;
+        let width = (r - x) * sx;
+        let height = (b - y) * sy;
+        if width < 1. || height < 1. || self.text.is_empty() {
+            return;
+        }
+        let run = [TextRun {
+            len: self.text.len(),
+            font: face,
+            color: rgb(INK_ON_PAPER).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        const LINE_HEIGHT: f32 = 1.3;
+        let shape = |size: f32, window: &mut Window| -> Vec<WrappedLine> {
+            window
+                .text_system()
+                .shape_text(self.text.clone(), px(size), &run, Some(px(width)), None)
+                .map(|lines| lines.into_vec())
+                .unwrap_or_default()
+        };
+        let fits = |lines: &[WrappedLine], size: f32| -> f32 {
+            let spacing = px(size * LINE_HEIGHT);
+            lines
+                .iter()
+                .map(|line| f32::from(line.size(spacing).height))
+                .sum()
+        };
+        let mut low = 1.0f32;
+        let mut high = width.min(height).max(1.);
+        let mut chosen: Option<(f32, Vec<WrappedLine>)> = None;
+        for _ in 0..12 {
+            let mid = (low + high) * 0.5;
+            let shaped = shape(mid, window);
+            if fits(&shaped, mid) <= height + 0.5 {
+                chosen = Some((mid, shaped));
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let (size, lines) = chosen.unwrap_or_else(|| (1., shape(1., window)));
+        let spacing = px(size * LINE_HEIGHT);
+        let mut at = origin + point(px(x * sx), px(y * sy));
+        let area = gpui::Bounds::new(at, gpui::size(px(width), px(height)));
+        for line in &lines {
+            let _ = line.paint(at, spacing, TextAlign::Left, Some(area), window, cx);
+            at.y += line.size(spacing).height;
+        }
+    }
+}
+
 const INK_ON_PAPER: u32 = 0x152339;
 
 /// Minimum characters per line for merged (translated) vertical text.
@@ -103,22 +175,6 @@ fn widened(block: &Block, frame: Quad) -> Quad {
     let center = (left + right) * 0.5;
     let left = (center - width * 0.5).clamp(frame_left, (frame_right - width).max(frame_left));
     Quad::rect(left, top, width, bottom - top)
-}
-
-/// Wrapped horizontal text filling the widened area of a merged block.
-fn merged_label(text: &str, quad: Quad, sx: f32, sy: f32) -> Div {
-    let [left, top, right, bottom] = quad.bounds();
-    let (w, h) = (right - left, bottom - top);
-    // Fit the wrapped text so the merged passage never clips.
-    let size = ocr_rs::inline::fit_size(text, w, h, 1.3) * 0.98 * sy;
-    label(text, size, INK_ON_PAPER)
-        .absolute()
-        .left(px(left * sx))
-        .top(px(top * sy))
-        .w(px(w * sx))
-        .h(px(h * sy))
-        .overflow_hidden()
-        .line_height(px(size * 1.3))
 }
 
 fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
@@ -298,6 +354,7 @@ impl Workspace {
             );
         }
         let mut spans = Vec::new();
+        let mut paragraphs: Vec<Paragraph> = Vec::new();
         let mut clicks = Vec::new();
         for (index, block) in page.blocks.iter().enumerate() {
             let merged = translated.then(|| merged_vertical(block)).flatten();
@@ -339,7 +396,10 @@ impl Workspace {
                 .hover(|d| d.bg(rgba(0x287aff17))),
             );
             if let Some(text) = merged {
-                paper = paper.child(merged_label(&text, quad, sx, sy));
+                paragraphs.push(Paragraph {
+                    text: text.into(),
+                    bounds: quad.bounds(),
+                });
             } else if let Some(grid) = &block.table {
                 for cell in &grid.cells {
                     let bounds = block.quad.map(grid.bounds(cell));
@@ -381,6 +441,9 @@ impl Workspace {
                     move |bounds, _, window, cx| {
                         for span in spans {
                             span.paint(face.clone(), bounds.origin, sx, sy, window, cx);
+                        }
+                        for paragraph in paragraphs {
+                            paragraph.paint(face.clone(), bounds.origin, sx, sy, window, cx);
                         }
                     },
                 )
