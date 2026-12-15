@@ -46,6 +46,13 @@ enum ModelAction {
 }
 
 fn main() -> Result<()> {
+    ocr_rs::batch::cleanup_stale();
+    let outcome = run();
+    ocr_rs::batch::cleanup();
+    outcome
+}
+
+fn run() -> Result<()> {
     // All CLI output is English, including shared progress, warnings and errors.
     Language::En.activate();
     let args = Args::parse();

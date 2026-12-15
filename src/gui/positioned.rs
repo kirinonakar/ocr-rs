@@ -2,13 +2,13 @@
 //! is drawn here, over the optional original raster background.
 use super::{
     components::*,
-    interaction::Pane,
+    interaction::{Handle, Pane},
     rich::Formula,
     state::{Action, Workspace},
 };
 use gpui::{
-    App, Context, Div, FontWeight, SharedString, TextAlign, TextRun, Window, WrappedLine, canvas,
-    div, img, point, prelude::*, px, rgb, rgba,
+    App, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, TextAlign, TextRun,
+    Window, WrappedLine, canvas, div, img, point, prelude::*, px, rgb, rgba,
 };
 use ocr_rs::{Block, Line, Quad};
 
@@ -141,6 +141,9 @@ const INK_ON_PAPER: u32 = 0x152339;
 /// Minimum characters per line for merged (translated) vertical text.
 const MERGED_COLUMNS: f32 = 4.;
 
+/// Edge of a selected block's resize handle, in screen pixels.
+const HANDLE: f32 = 10.;
+
 /// Vertical columns are merged into one passage when the text was translated,
 /// matching the exported HTML.
 pub(super) fn merged_vertical(block: &Block) -> Option<String> {
@@ -164,9 +167,15 @@ pub(super) fn merged_vertical(block: &Block) -> Option<String> {
 /// while staying inside the page.
 pub(super) fn widened(block: &Block, frame: Quad) -> Quad {
     let [left, top, right, bottom] = block.quad.bounds();
-    let columns = block.lines.len().max(1) as f32;
     let width = right - left;
-    let wanted = (width / columns * MERGED_COLUMNS).max(width);
+    // Column width comes from the line boxes, so a user resized or already
+    // widened box is never widened a second time.
+    let column = block
+        .lines
+        .iter()
+        .map(|line| line.quad.dimensions().0)
+        .fold(0., f32::max);
+    let wanted = (column * MERGED_COLUMNS).max(width);
     if wanted <= width + 0.5 {
         return block.quad;
     }
@@ -356,6 +365,8 @@ impl Workspace {
         let mut spans = Vec::new();
         let mut paragraphs: Vec<Paragraph> = Vec::new();
         let mut clicks = Vec::new();
+        let mut handles = Vec::new();
+        let number = page.number;
         for (index, block) in page.blocks.iter().enumerate() {
             let merged = translated.then(|| merged_vertical(block)).flatten();
             // Merged vertical text is horizontal, so a narrow column block is
@@ -380,6 +391,50 @@ impl Workspace {
                         .border_1()
                         .border_color(rgb(0x5c98ee)),
                 );
+                // Eight handles resize the box; the drawn text follows the new
+                // box size automatically.
+                let [l, t, r2, b2] = quad.bounds();
+                let (mx, my) = ((l + r2) * 0.5, (t + b2) * 0.5);
+                for (slot, (handle, hx, hy)) in [
+                    (Handle::Nw, l, t),
+                    (Handle::N, mx, t),
+                    (Handle::Ne, r2, t),
+                    (Handle::E, r2, my),
+                    (Handle::Se, r2, b2),
+                    (Handle::S, mx, b2),
+                    (Handle::Sw, l, b2),
+                    (Handle::W, l, my),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    handles.push(
+                        div()
+                            .id(("block-handle", index * 8 + slot))
+                            .absolute()
+                            .left(px(hx * sx - HANDLE * 0.5))
+                            .top(px(hy * sy - HANDLE * 0.5))
+                            .w(px(HANDLE))
+                            .h(px(HANDLE))
+                            .rounded(px(2.))
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0x5c98ee))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                    this.begin_resize(
+                                        index,
+                                        number,
+                                        handle,
+                                        quad,
+                                        e.position,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    );
+                }
             }
             clicks.push(
                 press(
@@ -434,10 +489,11 @@ impl Workspace {
             }
         }
         let face = self.output_font();
+        let paper_bounds = self.interaction.result_paper.clone();
         paper = paper
             .child(
                 canvas(
-                    |_, _, _| (),
+                    move |rect, _, _| paper_bounds.set(rect),
                     move |bounds, _, window, cx| {
                         for span in spans {
                             span.paint(face.clone(), bounds.origin, sx, sy, window, cx);
@@ -451,7 +507,8 @@ impl Workspace {
                 .inset_0()
                 .size_full(),
             )
-            .children(clicks);
+            .children(clicks)
+            .children(handles);
         let content = div()
             .id("positioned")
             .flex_1()

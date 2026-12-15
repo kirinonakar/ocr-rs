@@ -219,9 +219,14 @@ fn merged_text(block: &Block) -> Option<String> {
 /// while staying inside the page.
 fn widened(block: &Block, frame: Quad) -> Quad {
     let [left, top, right, bottom] = block.quad.bounds();
-    let columns = block.lines.len().max(1) as f32;
     let width = right - left;
-    let wanted = (width / columns * MERGED_COLUMNS).max(width);
+    // Column width comes from the line boxes, so a resized box keeps its width.
+    let column = block
+        .lines
+        .iter()
+        .map(|line| line.quad.dimensions().0)
+        .fold(0., f32::max);
+    let wanted = (column * MERGED_COLUMNS).max(width);
     if wanted <= width + 0.5 {
         return block.quad;
     }

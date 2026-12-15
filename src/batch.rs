@@ -15,6 +15,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -114,6 +115,103 @@ fn archive(path: &Path) -> bool {
         .is_some_and(|s| ARCHIVES.iter().any(|ext| s.eq_ignore_ascii_case(ext)))
 }
 
+/// A folder owned by this process where archives are extracted. Its lock file
+/// stays locked while the process runs, so a later run can tell which leftovers
+/// belong to an attempt that ended without cleanup and remove them.
+struct TempSession {
+    root: PathBuf,
+    lock: PathBuf,
+    _handle: File,
+}
+
+static SESSION: OnceLock<Option<TempSession>> = OnceLock::new();
+
+fn sessions_dir() -> PathBuf {
+    std::env::temp_dir().join("ocr-rs").join("sessions")
+}
+
+/// Whether a path points at a document extracted from an archive.
+pub fn extracted(path: &Path) -> bool {
+    path.starts_with(sessions_dir())
+}
+
+/// Remove extraction folders left behind by earlier runs that ended without
+/// calling [`cleanup`]. A folder whose lock can still be taken has no owner.
+pub fn cleanup_stale() {
+    let base = sessions_dir();
+    let Ok(entries) = fs::read_dir(&base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
+        {
+            continue;
+        }
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            continue;
+        };
+        if !matches!(file.try_lock(), Ok(())) {
+            continue;
+        }
+        let _ = fs::remove_file(&path);
+        if let Some(name) = path.file_stem() {
+            let _ = fs::remove_dir_all(base.join(name));
+        }
+    }
+}
+
+fn open_session() -> Result<TempSession> {
+    cleanup_stale();
+    let base = sessions_dir();
+    fs::create_dir_all(&base)?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let name = format!("{}-{unique}", std::process::id());
+    // The lock is taken before the folder exists, so another process scanning
+    // for stale sessions can never mistake a folder being created for one.
+    let lock = base.join(format!("{name}.lock"));
+    let handle = File::create(&lock)?;
+    handle.lock()?;
+    let root = base.join(name);
+    fs::create_dir_all(&root)?;
+    Ok(TempSession {
+        root,
+        lock,
+        _handle: handle,
+    })
+}
+
+fn session() -> Result<&'static TempSession> {
+    SESSION
+        .get_or_init(|| open_session().ok())
+        .as_ref()
+        .context(tr(
+            "임시 폴더를 만들 수 없습니다",
+            "Cannot create a temporary folder",
+        ))
+}
+
+/// Remove documents extracted by this process. Call when the application
+/// exits; anything left behind by a crash is removed by [`cleanup_stale`].
+pub fn cleanup() {
+    let Some(Some(session)) = SESSION.get() else {
+        return;
+    };
+    let _ = fs::remove_dir_all(&session.root);
+    let _ = fs::remove_file(&session.lock);
+    let _ = fs::remove_dir(sessions_dir());
+    let _ = fs::remove_dir(std::env::temp_dir().join("ocr-rs"));
+}
+
 /// Extract every supported member of an archive into a cache folder keyed by
 /// the archive's path, size and modification time. Reopening the same archive
 /// reuses the same files instead of adding duplicates to the queue.
@@ -131,10 +229,7 @@ fn unpack(path: &Path) -> Result<Vec<PathBuf>> {
     for byte in digest.finalize() {
         write!(&mut hash, "{byte:02x}")?;
     }
-    let dir = std::env::temp_dir()
-        .join("ocr-rs")
-        .join("archives")
-        .join(&hash[..16]);
+    let dir = session()?.root.join(&hash[..16]);
     if !dir.join(".complete").is_file() {
         if dir.exists() {
             fs::remove_dir_all(&dir)?;

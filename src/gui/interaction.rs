@@ -6,8 +6,12 @@ use gpui::{
     Bounds, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollEvent, ScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
-use ocr_rs::{Quad, locale::tr};
-use std::{cell::Cell, rc::Rc};
+use ocr_rs::{Block, Quad, locale::tr};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -15,10 +19,36 @@ pub enum Pane {
     Results,
 }
 
+/// Which edge or corner of a block box is being dragged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+#[derive(Clone, Copy)]
+pub struct Resize {
+    index: usize,
+    number: usize,
+    handle: Handle,
+    /// Pointer position of the previous move, in page coordinates.
+    origin: [f32; 2],
+    quad: Quad,
+}
+
 #[derive(Default)]
 pub struct Interaction {
     pub paper: Rc<Cell<Bounds<Pixels>>>,
+    /// Screen bounds of the positioned HTML preview paper.
+    pub result_paper: Rc<Cell<Bounds<Pixels>>>,
     pub selection: Option<Quad>,
+    pub resize: Option<Resize>,
     start: Option<[f32; 2]>,
     scrollbar: Option<ThumbDrag>,
 }
@@ -240,6 +270,114 @@ impl Workspace {
         ])
     }
 
+    /// Page coordinates of a pointer position over the positioned HTML preview.
+    pub fn result_position(&self, at: Point<Pixels>) -> Option<[f32; 2]> {
+        let p = self.page()?;
+        let bounds = self.interaction.result_paper.get();
+        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if w <= 0. || h <= 0. {
+            return None;
+        }
+        Some([
+            (f32::from(at.x - bounds.origin.x) / w).clamp(0., 1.) * p.width as f32,
+            (f32::from(at.y - bounds.origin.y) / h).clamp(0., 1.) * p.height as f32,
+        ])
+    }
+
+    /// Start dragging a resize handle of the selected block.
+    pub fn begin_resize(
+        &mut self,
+        index: usize,
+        number: usize,
+        handle: Handle,
+        quad: Quad,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() || self.menu.is_some() {
+            return;
+        }
+        let Some(origin) = self.result_position(at) else {
+            return;
+        };
+        // Snapshot the page so a resize can be undone with Ctrl+Z.
+        if let Some(entry) = self.entries.get_mut(self.selected) {
+            let snapshot = entry
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.pages.iter().find(|p| p.number == number).cloned());
+            if let Some(page) = snapshot {
+                entry.undo = Some((number, page));
+            }
+        }
+        self.interaction.selection = None;
+        self.interaction.resize = Some(Resize {
+            index,
+            number,
+            handle,
+            origin,
+            quad,
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn resize_pointer(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(resize) = self.interaction.resize else {
+            return;
+        };
+        let Some(pos) = self.result_position(e.position) else {
+            return;
+        };
+        // Apply only the delta since the previous move, so the edge stays
+        // under the pointer instead of accumulating the whole drag each time.
+        let moved = Resize { origin: pos, ..resize };
+        self.interaction.resize = Some(moved);
+        let (pw, ph) = match self.page() {
+            Some(page) => (page.width as f32, page.height as f32),
+            None => return,
+        };
+        const MIN: f32 = 8.;
+        let [mut left, mut top, mut right, mut bottom] = resize.quad.bounds();
+        let dx = pos[0] - resize.origin[0];
+        let dy = pos[1] - resize.origin[1];
+        if matches!(resize.handle, Handle::Nw | Handle::W | Handle::Sw) {
+            left = (left + dx).clamp(0., (right - MIN).max(0.));
+        }
+        if matches!(resize.handle, Handle::Ne | Handle::E | Handle::Se) {
+            right = (right + dx).clamp((left + MIN).min(pw), pw);
+        }
+        if matches!(resize.handle, Handle::Nw | Handle::N | Handle::Ne) {
+            top = (top + dy).clamp(0., (bottom - MIN).max(0.));
+        }
+        if matches!(resize.handle, Handle::Sw | Handle::S | Handle::Se) {
+            bottom = (bottom + dy).clamp((top + MIN).min(ph), ph);
+        }
+        let next = Quad::rect(left, top, right - left, bottom - top);
+        if next == resize.quad {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(self.selected) else {
+            return;
+        };
+        let Some(doc) = &mut entry.doc else {
+            return;
+        };
+        let Some(page) = Arc::make_mut(doc)
+            .pages
+            .iter_mut()
+            .find(|p| p.number == resize.number)
+        else {
+            return;
+        };
+        let Some(block) = page.blocks.get_mut(resize.index) else {
+            return;
+        };
+        scale_block(block, resize.quad, next);
+        self.interaction.resize = Some(Resize { quad: next, ..moved });
+        cx.notify();
+    }
+
     pub fn begin_selection(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         if self.busy.is_some()
             || self.menu.is_some()
@@ -256,6 +394,7 @@ impl Workspace {
 
     pub fn move_pointer(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.pressed_button != Some(MouseButton::Left) {
+            self.interaction.resize = None;
             return;
         }
         if let Some(drag) = &self.interaction.scrollbar {
@@ -267,6 +406,8 @@ impl Workspace {
             );
             self.sync_scroll(drag.pane);
             cx.notify();
+        } else if self.interaction.resize.is_some() {
+            self.resize_pointer(e, cx);
         } else if let Some(start) = self.interaction.start
             && let Some(end) = self.paper_position(e.position)
         {
@@ -282,6 +423,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.interaction.scrollbar.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.interaction.resize.take().is_some() {
             cx.notify();
             return;
         }
@@ -394,6 +539,40 @@ impl Workspace {
             self.sync_scroll(pane);
         }
         cx.notify();
+    }
+}
+
+/// Move a block to `new` and map its line boxes proportionally, so the drawn
+/// text size follows the new box size. Line boxes are always mapped, which also
+/// keeps the merged vertical text width floor consistent while dragging.
+fn scale_block(block: &mut Block, old: Quad, new: Quad) {
+    let [ol, ot, or, ob] = old.bounds();
+    let [nl, nt, nr, nb] = new.bounds();
+    let sx = if (or - ol).abs() > 0.01 {
+        (nr - nl) / (or - ol)
+    } else {
+        1.
+    };
+    let sy = if (ob - ot).abs() > 0.01 {
+        (nb - nt) / (ob - ot)
+    } else {
+        1.
+    };
+    let map = |q: Quad| {
+        let [x, y, r, b] = q.bounds();
+        Quad::rect(
+            nl + (x - ol) * sx,
+            nt + (y - ot) * sy,
+            (r - x) * sx,
+            (b - y) * sy,
+        )
+    };
+    block.quad = new;
+    for bar in &mut block.bars {
+        bar.quad = map(bar.quad);
+    }
+    for line in &mut block.lines {
+        line.quad = map(line.quad);
     }
 }
 

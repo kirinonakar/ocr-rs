@@ -10,7 +10,7 @@ use ocr_rs::locale::Language;
 use ocr_rs::locale::tr;
 use ocr_rs::{
     Assets, Control, Document, Format, Page,
-    batch::{ARCHIVES, Settings},
+    batch::{ARCHIVES, Settings, extracted},
     export,
     inference::{Device, Mode},
     source::EXTENSIONS,
@@ -462,7 +462,14 @@ impl Workspace {
                 }
             }
             Event::Files(files) => {
-                self.options.remember(&files);
+                // Extracted archive members disappear on exit, so they are
+                // not worth offering in the recent list.
+                let recent: Vec<_> = files
+                    .iter()
+                    .filter(|path| !extracted(path))
+                    .cloned()
+                    .collect();
+                self.options.remember(&recent);
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }
