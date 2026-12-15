@@ -8,16 +8,19 @@ use ocr_rs::message;
 use ocr_rs::{Control, Document, Line, Quad, Source};
 use std::collections::HashMap;
 use std::path::Path;
-use windows_sys::Win32::Foundation::RECT;
+use unicode_width::UnicodeWidthChar;
+use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP,
-    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, FillRect, GdiFlush,
-    HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_TOP,
+    DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, FillRect, GdiFlush,
+    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 
 const INK: u32 = 0x152339;
+const LINE_HEIGHT: f32 = 1.3;
 
 fn colorref(rgb: u32) -> u32 {
     ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
@@ -32,6 +35,8 @@ struct Canvas {
     width: i32,
     height: i32,
     face: Vec<u16>,
+    /// Em size in pixels per unit of GDI character height, measured once.
+    em_ratio: f32,
     fonts: HashMap<(i32, bool), HFONT>,
 }
 
@@ -78,6 +83,38 @@ impl Canvas {
             SelectObject(dc, base);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, colorref(INK));
+            // GDI sizes a font by ascent+descent, while the preview sizes it by
+            // em. A full-width glyph advances exactly one em, so measure one once
+            // to convert the requested pixel sizes.
+            let mut em_ratio = 1.0f32;
+            let probe = CreateFontW(
+                -100,
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_TT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                ANTIALIASED_QUALITY as u32,
+                DEFAULT_PITCH as u32,
+                face.as_ptr(),
+            );
+            if !probe.is_null() {
+                SelectObject(dc, probe);
+                let sample: Vec<u16> = "한".encode_utf16().collect();
+                let mut extent = SIZE { cx: 0, cy: 0 };
+                if GetTextExtentPoint32W(dc, sample.as_ptr(), sample.len() as i32, &mut extent) != 0
+                    && extent.cx > 0
+                {
+                    em_ratio = (extent.cx as f32 / 100.).clamp(0.5, 2.);
+                }
+                SelectObject(dc, base);
+                DeleteObject(probe);
+            }
             Ok(Self {
                 dc,
                 bitmap,
@@ -87,13 +124,14 @@ impl Canvas {
                 width: w,
                 height: h,
                 face,
+                em_ratio,
                 fonts: HashMap::new(),
             })
         }
     }
 
-    fn font(&mut self, size: f32, bold: bool) -> HFONT {
-        let key = ((size.round() as i32).max(1), bold);
+    fn font(&mut self, height: i32, bold: bool) -> HFONT {
+        let key = (height.max(1), bold);
         if let Some(&font) = self.fonts.get(&key) {
             return font;
         }
@@ -121,10 +159,23 @@ impl Canvas {
         font
     }
 
-    fn select(&mut self, size: f32, bold: bool) {
-        let font = self.font(size, bold);
+    /// Select a font whose em size is `em` pixels and return its glyph box
+    /// height, which GDI uses for ascent+descent.
+    fn select(&mut self, em: f32, bold: bool) -> f32 {
+        let height = ((em / self.em_ratio).round() as i32).max(1);
+        let font = self.font(height, bold);
         // SAFETY: the DC is valid and every cached font is deleted in Drop.
         unsafe { SelectObject(self.dc, font) };
+        height as f32
+    }
+
+    fn measure(&self, wide: &[u16]) -> f32 {
+        let mut extent = SIZE { cx: 0, cy: 0 };
+        // SAFETY: the DC has a selected font and the slice outlives the call.
+        unsafe {
+            GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut extent);
+        }
+        extent.cx as f32
     }
 
     fn fill(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
@@ -152,48 +203,44 @@ impl Canvas {
         self.fill(x + w - 1., y, 1., h, color);
     }
 
-    fn line_width(&self, wide: &[u16]) -> f32 {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        // SAFETY: the text slice outlives the call and DT_CALCRECT writes to `rect`.
-        unsafe {
-            DrawTextW(
-                self.dc,
-                wide.as_ptr(),
-                wide.len() as i32,
-                &mut rect,
-                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
-            );
+    /// Greedy word wrap matching the preview: Latin words stay together, CJK
+    /// characters can break anywhere, and trailing whitespace is dropped.
+    fn wrap(&self, text: &str, width: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            let mut line = String::new();
+            let mut used = 0.0f32;
+            for token in tokens(paragraph) {
+                let wide: Vec<u16> = token.encode_utf16().collect();
+                let w = self.measure(&wide);
+                if token.chars().all(char::is_whitespace) {
+                    if !line.is_empty() {
+                        line.push_str(&token);
+                        used += w;
+                    }
+                    continue;
+                }
+                if used + w > width && !line.trim_end().is_empty() {
+                    lines.push(line.trim_end().to_owned());
+                    line.clear();
+                    used = 0.;
+                }
+                line.push_str(&token);
+                used += w;
+            }
+            lines.push(line.trim_end().to_owned());
         }
-        (rect.right - rect.left) as f32
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
     }
 
-    fn wrapped_height(&self, wide: &[u16], width: f32) -> f32 {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width.round() as i32,
-            bottom: 0,
-        };
-        // SAFETY: same contract as `line_width`, with word wrapping enabled.
-        unsafe {
-            DrawTextW(
-                self.dc,
-                wide.as_ptr(),
-                wide.len() as i32,
-                &mut rect,
-                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
-            );
-        }
-        (rect.bottom - rect.top) as f32
-    }
-
-    /// Draw one measured span like the preview does: box height as the font
-    /// size, then scaled to the box width.
+    /// Draw one measured span like the preview does: the box height is the font
+    /// size, scaled to the box width, and vertically centred on the glyph box.
     fn span(&mut self, text: &str, bounds: [f32; 4], bold: bool, center: bool) {
         let [x, y, r, b] = bounds;
         let (width, height) = (r - x, b - y);
@@ -201,14 +248,13 @@ impl Canvas {
             return;
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let size = height.clamp(2., 300.);
-        self.select(size, bold);
-        let natural = self.line_width(&wide).max(0.1);
+        let em = height.clamp(2., 300.);
+        let mut cell = self.select(em, bold);
+        let natural = self.measure(&wide).max(0.1);
         let factor = (width / natural).min(1.15);
         let fitted = if (factor - 1.).abs() > 0.015 {
-            let scaled = (factor * size).max(1.);
-            self.select(scaled, bold);
-            self.line_width(&wide)
+            cell = self.select((factor * em).max(1.), bold);
+            self.measure(&wide)
         } else {
             natural
         };
@@ -217,25 +263,30 @@ impl Canvas {
         } else {
             0.
         };
+        // Centre the glyph box in the line box, as the preview paints it.
+        let top = y + (height - cell) * 0.5;
         let mut rect = RECT {
-            left: (x + offset).round() as i32,
-            top: y.round() as i32,
-            right: (x + width).round() as i32,
-            bottom: (y + height).round() as i32,
+            left: (x + offset).floor() as i32,
+            top: top.floor() as i32,
+            right: (x + width + 2.).ceil() as i32,
+            bottom: (top + cell + 2.).ceil() as i32,
         };
-        // SAFETY: single-line DT_TOP drawing inside the span box.
+        // SAFETY: single line with DT_NOCLIP, so glyphs are never cut by the
+        // box, matching the preview which paints without clipping.
         unsafe {
             DrawTextW(
                 self.dc,
                 wide.as_ptr(),
                 wide.len() as i32,
                 &mut rect,
-                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP,
             );
         }
     }
 
     /// Wrapped horizontal paragraph for a merged (translated) vertical block.
+    /// The size is fitted with the preview's 1.3 line spacing and rows are drawn
+    /// one by one, so the saved text matches what is on screen.
     fn paragraph(&mut self, text: &str, bounds: [f32; 4]) {
         let [x, y, r, b] = bounds;
         let (width, height) = (r - x, b - y);
@@ -243,36 +294,42 @@ impl Canvas {
         if width < 1. || height < 1. || text.is_empty() {
             return;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let mut chosen = 1.0f32;
         let mut low = 1.0f32;
         let mut high = width.min(height).max(1.);
+        let mut chosen = 1.0f32;
         for _ in 0..12 {
             let mid = (low + high) * 0.5;
             self.select(mid, false);
-            if self.wrapped_height(&wide, width) <= height + 0.5 {
+            let count = self.wrap(text, width).len() as f32;
+            if count * LINE_HEIGHT * mid <= height + 0.5 {
                 chosen = mid;
                 low = mid;
             } else {
                 high = mid;
             }
         }
-        self.select(chosen, false);
-        let mut rect = RECT {
-            left: x.round() as i32,
-            top: y.round() as i32,
-            right: (x + width).round() as i32,
-            bottom: (y + height).round() as i32,
-        };
-        // SAFETY: word-wrapped drawing inside the widened block box.
-        unsafe {
-            DrawTextW(
-                self.dc,
-                wide.as_ptr(),
-                wide.len() as i32,
-                &mut rect,
-                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
-            );
+        let cell = self.select(chosen, false);
+        let spacing = chosen * LINE_HEIGHT;
+        let lines = self.wrap(text, width);
+        for (index, line) in lines.iter().enumerate() {
+            let wide: Vec<u16> = line.encode_utf16().collect();
+            let top = y + index as f32 * spacing + (spacing - cell) * 0.5;
+            let mut rect = RECT {
+                left: x.floor() as i32,
+                top: top.floor() as i32,
+                right: (x + width + 2.).ceil() as i32,
+                bottom: (top + cell + 2.).ceil() as i32,
+            };
+            // SAFETY: single wrapped row with DT_NOCLIP.
+            unsafe {
+                DrawTextW(
+                    self.dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rect,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP,
+                );
+            }
         }
     }
 
@@ -462,4 +519,40 @@ fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
         bold,
         false,
     );
+}
+
+/// Break text into wrap units: words of narrow characters, whitespace runs and
+/// single wide (CJK) characters.
+fn tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut space = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            space.push(c);
+        } else if c.width() == Some(2) {
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            if !space.is_empty() {
+                out.push(std::mem::take(&mut space));
+            }
+            out.push(c.to_string());
+        } else {
+            if !space.is_empty() {
+                out.push(std::mem::take(&mut space));
+            }
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    if !space.is_empty() {
+        out.push(space);
+    }
+    out
 }
