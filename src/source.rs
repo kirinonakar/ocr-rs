@@ -14,6 +14,7 @@ use hayro::{
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Ordering,
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
     io::{Cursor, Read},
@@ -268,7 +269,7 @@ fn open_pdf(bytes: Vec<u8>, path: &Path) -> Result<Pdf> {
     }
 }
 
-/// Read every supported archive member as a page source in name order.
+/// Read every supported archive member as a page source in natural name order.
 fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     let mut members = Vec::new();
@@ -300,7 +301,7 @@ fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
         })?;
         members.push((relative.to_string_lossy().to_lowercase(), content));
     }
-    members.sort_by(|a, b| a.0.cmp(&b.0));
+    members.sort_by(|a, b| natural_cmp(&a.0, &b.0));
     ensure!(
         !members.is_empty(),
         tr(
@@ -309,6 +310,52 @@ fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
         )
     );
     Ok(Content::Archive(members.into_iter().map(|(_, c)| c).collect()))
+}
+
+/// Compare archive member names so runs of digits sort by numeric value, which
+/// keeps `2.png` before `10.png`.
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut a = a.as_bytes();
+    let mut b = b.as_bytes();
+    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let a_run = digit_run(a).len();
+            let b_run = digit_run(b).len();
+            let order = {
+                let a_num = trim_zeros(&a[..a_run]);
+                let b_num = trim_zeros(&b[..b_run]);
+                a_num
+                    .len()
+                    .cmp(&b_num.len())
+                    .then_with(|| a_num.cmp(b_num))
+            };
+            if order != Ordering::Equal {
+                return order;
+            }
+            if a_run != b_run {
+                // Same value with different zero padding: keep the shorter run first.
+                return a_run.cmp(&b_run);
+            }
+            a = &a[a_run..];
+            b = &b[b_run..];
+        } else if x != y {
+            return x.cmp(&y);
+        } else {
+            a = &a[1..];
+            b = &b[1..];
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn digit_run(bytes: &[u8]) -> &[u8] {
+    let len = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
+    &bytes[..len]
+}
+
+fn trim_zeros(digits: &[u8]) -> &[u8] {
+    let zeros = digits.iter().take_while(|c| **c == b'0').count();
+    &digits[zeros..]
 }
 
 /// macOS resource forks and archive metadata are not documents.
@@ -618,5 +665,15 @@ mod tests {
         );
         assert!(source.render(3, 72).is_err());
         assert!(source.pdf().is_none());
+    }
+
+    #[test]
+    fn archive_members_sort_naturally() {
+        let mut names = ["10.png", "2.png", "a10.png", "a2.png", "b.png", "1.png"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            ["1.png", "2.png", "10.png", "a2.png", "a10.png", "b.png"]
+        );
     }
 }

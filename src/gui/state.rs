@@ -99,6 +99,7 @@ pub enum Action {
     Copy,
     CopyBlock(usize),
     EditBlock(usize),
+    DeleteBlock(usize),
     Font(Option<usize>),
     Recent(usize),
     ClearRecent,
@@ -788,6 +789,29 @@ impl Workspace {
         }
         self.handle_edit(page);
     }
+    pub(super) fn delete_block(&mut self, i: usize) {
+        let Some(mut page) = self.page().cloned() else {
+            return;
+        };
+        if i >= page.blocks.len() {
+            return;
+        }
+        page.blocks.remove(i);
+        self.editing = None;
+        let e = &mut self.entries[self.selected];
+        if let Some(doc) = &mut e.doc {
+            let old = std::mem::replace(&mut Arc::make_mut(doc).pages[e.number - 1], page);
+            e.undo = Some((e.number, old));
+            self.selected_block = None;
+            self.interaction.clear_selection();
+            self.error = false;
+            self.message = tr(
+                "영역을 삭제했습니다 · Ctrl+Z로 취소",
+                "Block deleted · Ctrl+Z to undo",
+            )
+            .into();
+        }
+    }
     fn handle_edit(&mut self, page: Page) {
         let e = &mut self.entries[self.selected];
         if let Some(doc) = &mut e.doc {
@@ -1126,6 +1150,9 @@ impl Workspace {
             }
             EditBlock(i) if !busy => {
                 self.begin_edit(i, window, cx);
+            }
+            DeleteBlock(i) if !busy => {
+                self.delete_block(i);
             }
             CopyBlock(i) => {
                 if let Err(e) = self.copy(Some(i)) {

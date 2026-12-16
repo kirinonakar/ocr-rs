@@ -134,6 +134,18 @@ impl Workspace {
                 .child(
                     square(
                         pal,
+                        "delete-block",
+                        Action::DeleteBlock(i),
+                        Icon::Trash,
+                        self.busy.is_none(),
+                        cx,
+                    )
+                    .aria_label(tr("삭제", "Delete"))
+                    .size(px(23.)),
+                )
+                .child(
+                    square(
+                        pal,
                         "copy-block",
                         Action::CopyBlock(i),
                         Icon::Copy,
