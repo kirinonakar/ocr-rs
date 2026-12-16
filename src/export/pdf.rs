@@ -5,6 +5,7 @@ use crate::message;
 use crate::{Control, Document, Line, Page, Source, source::pixel_to_pdf};
 use anyhow::{Context, Result, bail, ensure};
 use hayro::kurbo::{Affine, Point};
+use image::RgbImage;
 use lopdf::{
     Dictionary, Document as Pdf, IncrementalDocument, Object, ObjectId, Stream, dictionary,
 };
@@ -68,37 +69,7 @@ pub(super) fn write(
         for page in &doc.pages {
             control.check()?;
             let rgb = source.render(page.number, doc.dpi)?;
-            let (w, h) = rgb.dimensions();
-            ensure!(
-                (w, h) == (page.width, page.height),
-                tr(
-                    "이미지 크기가 변경되었습니다",
-                    "The image dimensions have changed"
-                )
-            );
-            let ratio = 72. / doc.dpi as f64;
-            let width = w as f64 * ratio;
-            let height = h as f64 * ratio;
-            let mut image = Stream::new(
-                dictionary! {
-                    "Type"=>"XObject", "Subtype"=>"Image", "Width"=>w, "Height"=>h,
-                    "ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8
-                },
-                rgb.into_raw(),
-            );
-            image.compress()?;
-            let image_id = pdf.add_object(image);
-            let draw = pdf.add_object(Stream::new(
-                dictionary! {},
-                format!("q\n{width:.5} 0 0 {height:.5} 0 0 cm\n/Original Do\nQ\n").into_bytes(),
-            ));
-            let transform = Affine::new([ratio, 0., 0., -ratio, 0., height]);
-            let text = pdf.add_object(text_stream(page, transform, &font, "OcrRs")?);
-            let id=pdf.add_object(dictionary!{
-                "Type"=>"Page", "Parent"=>tree, "MediaBox"=>vec![0.into(),0.into(),width.into(),height.into()],
-                "Resources"=>dictionary!{ "XObject"=>dictionary!{"Original"=>image_id}, "Font"=>dictionary!{"OcrRs"=>font.id} },
-                "Contents"=>vec![Object::Reference(draw),Object::Reference(text)]
-            });
+            let id = raster_page(&mut pdf, tree, page, &rgb, doc.dpi, &font)?;
             kids.push(Object::Reference(id));
         }
         pdf.objects.insert(
@@ -111,6 +82,77 @@ pub(super) fn write(
         pdf.trailer.set("Root", catalog);
         pdf.save_to(out)?;
     }
+    Ok(())
+}
+
+/// Write one rendered page image with its invisible text layer and return the
+/// new page object. The raster carries the visible page, while the text layer
+/// keeps the recognized text selectable and searchable.
+fn raster_page(
+    pdf: &mut Pdf,
+    tree: ObjectId,
+    page: &Page,
+    raster: &RgbImage,
+    dpi: u32,
+    font: &Font,
+) -> Result<ObjectId> {
+    let (w, h) = raster.dimensions();
+    ensure!(
+        (w, h) == (page.width, page.height),
+        tr(
+            "이미지 크기가 변경되었습니다",
+            "The image dimensions have changed"
+        )
+    );
+    let ratio = 72. / dpi as f64;
+    let width = w as f64 * ratio;
+    let height = h as f64 * ratio;
+    let mut image = Stream::new(
+        dictionary! {
+            "Type"=>"XObject", "Subtype"=>"Image", "Width"=>w, "Height"=>h,
+            "ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8
+        },
+        raster.as_raw().clone(),
+    );
+    image.compress()?;
+    let image_id = pdf.add_object(image);
+    let draw = pdf.add_object(Stream::new(
+        dictionary! {},
+        format!("q\n{width:.5} 0 0 {height:.5} 0 0 cm\n/Original Do\nQ\n").into_bytes(),
+    ));
+    let transform = Affine::new([ratio, 0., 0., -ratio, 0., height]);
+    let text = pdf.add_object(text_stream(page, transform, font, "OcrRs")?);
+    Ok(pdf.add_object(dictionary! {
+        "Type"=>"Page", "Parent"=>tree, "MediaBox"=>vec![0.into(),0.into(),width.into(),height.into()],
+        "Resources"=>dictionary!{ "XObject"=>dictionary!{"Original"=>image_id}, "Font"=>dictionary!{"OcrRs"=>font.id} },
+        "Contents"=>vec![Object::Reference(draw),Object::Reference(text)]
+    }))
+}
+
+/// Write one page rendered like the positioned HTML preview as a single page
+/// PDF. The raster already shows the original page under white OCR boxes, so
+/// only the invisible text layer is added on top.
+pub(super) fn preview(
+    doc: &Document,
+    page: &Page,
+    raster: &RgbImage,
+    out: &mut impl Write,
+    control: &Control,
+) -> Result<()> {
+    control.check()?;
+    let mut pdf = Pdf::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = Font::add(doc, &mut pdf)?;
+    let id = raster_page(&mut pdf, tree, page, raster, doc.dpi, &font)?;
+    pdf.objects.insert(
+        tree,
+        Object::Dictionary(
+            dictionary! {"Type"=>"Pages","Count"=>1,"Kids"=>vec![Object::Reference(id)]},
+        ),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>tree});
+    pdf.trailer.set("Root", catalog);
+    pdf.save_to(out)?;
     Ok(())
 }
 

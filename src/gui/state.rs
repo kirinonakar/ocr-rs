@@ -93,6 +93,7 @@ pub enum Action {
     Fit,
     Save(Format),
     SavePng,
+    SavePdf,
     Include(Format),
     Copy,
     CopyBlock(usize),
@@ -1031,7 +1032,7 @@ impl Workspace {
                 }
                 self.menu = Some(super::state::Menu::Batch);
             }
-            Save(_) | SavePng if !busy => self.pick(action, window, cx),
+            Save(_) | SavePng | SavePdf if !busy => self.pick(action, window, cx),
             _ => {}
         }
         cx.notify();
@@ -1093,6 +1094,23 @@ impl Workspace {
                         vec![]
                     }
                 }
+                Action::SavePdf => {
+                    if let Some(doc) = &doc {
+                        let name = format!(
+                            "{}.ocr.pdf",
+                            doc.source.file_stem().unwrap_or_default().to_string_lossy()
+                        );
+                        dialog
+                            .add_filter(tr("PDF 문서", "PDF document"), &["pdf"])
+                            .set_file_name(name)
+                            .save_file()
+                            .await
+                            .into_iter()
+                            .collect()
+                    } else {
+                        vec![]
+                    }
+                }
                 _ => {
                     let dialog = match action {
                         Action::ChangeFolder => dialog
@@ -1139,6 +1157,25 @@ impl Workspace {
                                 let family = s.output_font().family.to_string();
                                 s.launch(
                                     Work::SavePng {
+                                        doc,
+                                        number,
+                                        path,
+                                        family,
+                                        background: s.html_background,
+                                    },
+                                    tr("저장 중", "Saving…"),
+                                );
+                            }
+                        }
+                        Action::SavePdf => {
+                            if let Some(doc) = doc {
+                                if path.extension().is_none() {
+                                    path.set_extension("pdf");
+                                }
+                                let number = s.current().map_or(1, |e| e.number);
+                                let family = s.output_font().family.to_string();
+                                s.launch(
+                                    Work::SavePdf {
                                         doc,
                                         number,
                                         path,

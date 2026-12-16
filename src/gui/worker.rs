@@ -147,6 +147,13 @@ pub enum Work {
         family: String,
         background: bool,
     },
+    SavePdf {
+        doc: Arc<Document>,
+        number: usize,
+        path: PathBuf,
+        family: String,
+        background: bool,
+    },
 }
 
 enum Command {
@@ -266,7 +273,11 @@ impl ModelWorker {
         let worker = control.clone();
         if matches!(
             task,
-            Work::Discover(_) | Work::Install(_) | Work::Save(..) | Work::SavePng { .. }
+            Work::Discover(_)
+                | Work::Install(_)
+                | Work::Save(..)
+                | Work::SavePng { .. }
+                | Work::SavePdf { .. }
         ) {
             // File I/O remains available while weights are loading.
             std::thread::Builder::new()
@@ -331,6 +342,16 @@ impl Work {
                 background,
             } => {
                 super::png::write(&doc, number, &path, &family, background, control)?;
+                Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
+            }
+            Work::SavePdf {
+                doc,
+                number,
+                path,
+                family,
+                background,
+            } => {
+                super::png::write_pdf(&doc, number, &path, &family, background, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
             Work::Correct {

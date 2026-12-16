@@ -397,6 +397,17 @@ impl Workspace {
                         cx,
                     )
                     .child(label(".png", 12., pal.muted)),
+                )
+                .child(
+                    item(
+                        pal,
+                        Action::SavePdf,
+                        tr("HTML 미리보기 PDF", "HTML preview PDF"),
+                        Icon::Doc,
+                        false,
+                        cx,
+                    )
+                    .child(label(".pdf", 12., pal.muted)),
                 ),
             Menu::Run => {
                 let page = self.current().map_or(1, |e| e.number);

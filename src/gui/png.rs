@@ -381,15 +381,14 @@ impl Drop for Canvas {
     }
 }
 
-/// Save one page as PNG, matching the positioned HTML preview layout.
-pub fn write(
+/// Render one page like the positioned HTML preview.
+fn render(
     doc: &Document,
     number: usize,
-    path: &Path,
     family: &str,
     background: bool,
     control: &Control,
-) -> Result<()> {
+) -> Result<RgbImage> {
     let page = doc
         .pages
         .iter()
@@ -462,13 +461,42 @@ pub fn write(
         }
     }
     control.check()?;
-    canvas.image().save(path).with_context(|| {
+    Ok(canvas.image())
+}
+
+/// Save one page as PNG, matching the positioned HTML preview layout.
+pub fn write(
+    doc: &Document,
+    number: usize,
+    path: &Path,
+    family: &str,
+    background: bool,
+    control: &Control,
+) -> Result<()> {
+    let image = render(doc, number, family, background, control)?;
+    image.save(path).with_context(|| {
         message!(
             "저장 실패 · {}",
             "Save failed · {}",
             path.display()
         )
     })
+}
+
+/// Save one page as PDF, matching the positioned HTML preview layout. Over the
+/// original page each OCR region stays a white box and the recognized text is
+/// kept as real text that can be selected, copied and searched.
+pub fn write_pdf(
+    doc: &Document,
+    number: usize,
+    path: &Path,
+    family: &str,
+    background: bool,
+    control: &Control,
+) -> Result<()> {
+    let raster = render(doc, number, family, background, control)?;
+    ocr_rs::export::save_preview(doc, number, &raster, path, true, control)?;
+    Ok(())
 }
 
 fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
