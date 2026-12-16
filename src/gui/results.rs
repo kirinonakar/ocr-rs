@@ -360,42 +360,15 @@ impl Workspace {
                 )
             })
             .child(spacer())
-            .child(
-                row()
-                    .rounded(px(7.))
-                    .bg(rgb(pal.backdrop))
-                    .p(px(3.))
-                    .children(
-                        [
-                            (Tab::Blocks, tr("영역별", "Blocks")),
-                            (Tab::Markdown, "MD"),
-                            (Tab::Html, "HTML"),
-                        ]
-                        .map(|(tab, text)| {
-                            press(text, Action::View(tab), has_page, cx)
-                                .h(px(24.))
-                                .px(px(9.))
-                                .rounded(px(5.))
-                                .when(self.tab == tab, |d| d.bg(rgb(pal.surface)).shadow_sm())
-                                .child(
-                                    label(
-                                        text,
-                                        12.,
-                                        if self.tab == tab { pal.ink } else { pal.muted },
-                                    )
-                                    .font_weight(FontWeight::SEMIBOLD),
-                                )
-                        }),
-                    ),
-            )
-            .when(self.tab == Tab::Html && has_page, |d| {
+            .when(has_page, |d| {
+                let enabled = self.tab == Tab::Html;
                 d.child(
-                    press("html-image", Action::HtmlBackground, true, cx)
+                    press("html-image", Action::HtmlBackground, enabled, cx)
                         .h(px(28.))
                         .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
-                        .hover(move |d| d.bg(rgb(pal.pale)))
+                        .when(enabled, move |d| d.hover(move |d| d.bg(rgb(pal.pale))))
                         .child(
                             div()
                                 .size(px(14.))
@@ -426,6 +399,34 @@ impl Workspace {
                         )),
                 )
             })
+            .child(
+                row()
+                    .rounded(px(7.))
+                    .bg(rgb(pal.backdrop))
+                    .p(px(3.))
+                    .children(
+                        [
+                            (Tab::Blocks, tr("영역별", "Blocks")),
+                            (Tab::Markdown, "MD"),
+                            (Tab::Html, "HTML"),
+                        ]
+                        .map(|(tab, text)| {
+                            press(text, Action::View(tab), has_page, cx)
+                                .h(px(24.))
+                                .px(px(9.))
+                                .rounded(px(5.))
+                                .when(self.tab == tab, |d| d.bg(rgb(pal.surface)).shadow_sm())
+                                .child(
+                                    label(
+                                        text,
+                                        12.,
+                                        if self.tab == tab { pal.ink } else { pal.muted },
+                                    )
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                        }),
+                    ),
+            )
             .child(
                 button(
                     pal,
