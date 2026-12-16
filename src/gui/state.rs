@@ -1318,12 +1318,19 @@ impl Workspace {
                                 if path.extension().is_none() {
                                     path.set_extension("pdf");
                                 }
-                                let number = s.current().map_or(1, |e| e.number);
+                                // An archive opens as one document whose members
+                                // are its pages, so its preview PDF keeps every
+                                // page like the PNG bundle does.
+                                let numbers = if batch::archive(&doc.source) {
+                                    doc.pages.iter().map(|p| p.number).collect()
+                                } else {
+                                    vec![s.current().map_or(1, |e| e.number)]
+                                };
                                 let family = s.output_font().family.to_string();
                                 s.launch(
                                     Work::SavePdf {
                                         doc,
-                                        number,
+                                        numbers,
                                         path,
                                         family,
                                         background: s.html_background,

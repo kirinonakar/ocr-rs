@@ -155,7 +155,7 @@ pub enum Work {
     },
     SavePdf {
         doc: Arc<Document>,
-        number: usize,
+        numbers: Vec<usize>,
         path: PathBuf,
         family: String,
         background: bool,
@@ -362,12 +362,12 @@ impl Work {
             }
             Work::SavePdf {
                 doc,
-                number,
+                numbers,
                 path,
                 family,
                 background,
             } => {
-                super::png::write_pdf(&doc, number, &path, &family, background, control)?;
+                super::png::write_pdf(&doc, &numbers, &path, &family, background, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
             Work::Correct {

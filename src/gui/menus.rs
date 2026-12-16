@@ -548,7 +548,11 @@ impl Workspace {
                         item(
                             pal,
                             Action::SavePdf,
-                            tr("HTML 미리보기 PDF", "HTML preview PDF"),
+                            if archive {
+                                tr("HTML 미리보기 PDF 묶음", "HTML preview PDF bundle")
+                            } else {
+                                tr("HTML 미리보기 PDF", "HTML preview PDF")
+                            },
                             Icon::Doc,
                             false,
                             cx,

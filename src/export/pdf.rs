@@ -129,25 +129,41 @@ fn raster_page(
     }))
 }
 
-/// Write one page rendered like the positioned HTML preview as a single page
-/// PDF. The raster already shows the original page under white OCR boxes, so
+/// Write the requested pages rendered like the positioned HTML preview as one
+/// PDF. Each raster already shows the original page under white OCR boxes, so
 /// only the invisible text layer is added on top.
 pub(super) fn preview(
     doc: &Document,
-    page: &Page,
-    raster: &RgbImage,
+    numbers: &[usize],
+    mut render: impl FnMut(usize) -> Result<RgbImage>,
     out: &mut impl Write,
     control: &Control,
 ) -> Result<()> {
     control.check()?;
+    ensure!(
+        !numbers.is_empty(),
+        tr("페이지 결과가 없습니다", "No page results")
+    );
     let mut pdf = Pdf::with_version("1.7");
     let tree = pdf.new_object_id();
     let font = Font::add(doc, &mut pdf)?;
-    let id = raster_page(&mut pdf, tree, page, raster, doc.dpi, &font)?;
+    let mut kids = Vec::new();
+    for &number in numbers {
+        control.check()?;
+        let page = doc
+            .pages
+            .iter()
+            .find(|p| p.number == number)
+            .context(tr("페이지 결과가 없습니다", "No page result"))?;
+        let raster = render(number)?;
+        let id = raster_page(&mut pdf, tree, page, &raster, doc.dpi, &font)?;
+        kids.push(Object::Reference(id));
+    }
+    let count = kids.len() as i64;
     pdf.objects.insert(
         tree,
         Object::Dictionary(
-            dictionary! {"Type"=>"Pages","Count"=>1,"Kids"=>vec![Object::Reference(id)]},
+            dictionary! {"Type"=>"Pages","Count"=>count,"Kids"=>kids},
         ),
     );
     let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>tree});

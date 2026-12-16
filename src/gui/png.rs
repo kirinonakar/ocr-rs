@@ -534,19 +534,26 @@ pub fn write_zip(
     Ok(())
 }
 
-/// Save one page as PDF, matching the positioned HTML preview layout. Over the
-/// original page each OCR region stays a white box and the recognized text is
-/// kept as real text that can be selected, copied and searched.
+/// Save the given pages as one PDF, matching the positioned HTML preview
+/// layout. Over the original page each OCR region stays a white box and the
+/// recognized text is kept as real text that can be selected, copied and
+/// searched.
 pub fn write_pdf(
     doc: &Document,
-    number: usize,
+    numbers: &[usize],
     path: &Path,
     family: &str,
     background: bool,
     control: &Control,
 ) -> Result<()> {
-    let raster = render(doc, number, family, background, control)?;
-    ocr_rs::export::save_preview(doc, number, &raster, path, true, control)?;
+    ocr_rs::export::save_preview(
+        doc,
+        numbers,
+        |number| render(doc, number, family, background, control),
+        path,
+        true,
+        control,
+    )?;
     Ok(())
 }
 

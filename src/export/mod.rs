@@ -97,23 +97,23 @@ pub fn save(
     Ok(target)
 }
 
-/// Save one page rendered like the positioned HTML preview as a single page
-/// PDF. The page image is the rendered preview, so the original page under
-/// white boxes stays visible, while a text layer keeps the recognized text.
+/// Save pages rendered like the positioned HTML preview as one PDF. Each page
+/// image is the rendered preview, so the original page under white boxes stays
+/// visible, while a text layer keeps the recognized text. The caller renders
+/// one page at a time, so every page raster is not held in memory at once.
 pub fn save_preview(
     doc: &Document,
-    number: usize,
-    raster: &image::RgbImage,
+    numbers: &[usize],
+    render: impl FnMut(usize) -> Result<image::RgbImage>,
     destination: &Path,
     overwrite: bool,
     control: &Control,
 ) -> Result<PathBuf> {
     control.check()?;
-    let page = doc
-        .pages
-        .iter()
-        .find(|p| p.number == number)
-        .context(tr("페이지 결과가 없습니다", "No page result"))?;
+    ensure!(
+        !numbers.is_empty(),
+        tr("페이지 결과가 없습니다", "No page results")
+    );
     let target = std::path::absolute(destination)?;
     ensure!(
         target != doc.source && !same_file::is_same_file(&doc.source, &target).unwrap_or(false),
@@ -137,7 +137,7 @@ pub fn save_preview(
     let mut temp = NamedTempFile::new_in(dir)?;
     {
         let mut out = BufWriter::new(&mut temp);
-        pdf::preview(doc, page, raster, &mut out, control)?;
+        pdf::preview(doc, numbers, render, &mut out, control)?;
         out.flush()?;
     }
     control.check()?;
