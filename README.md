@@ -71,7 +71,7 @@ The model location is resolved from `--model-dir`, then `OCR_RS_HOME`, then the 
 
 The desktop app additionally saves the current page as PNG. CLI formats do not include PNG.
 
-Inputs include PDF, PNG, JPEG, WebP, AVIF, BMP, TIFF, GIF and ZIP archives, whose supported members are extracted and processed together. For multi-frame images the first frame is used. Password-protected PDFs are unsupported. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ.
+Inputs include PDF, PNG, JPEG, WebP, AVIF, BMP, TIFF, GIF and ZIP archives, whose supported members are extracted and processed together. For multi-frame images the first frame is used. Encrypted PDFs open in the desktop app, which asks for the password when it is needed. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ.
 
 ## MCP
 

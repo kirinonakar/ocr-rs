@@ -6,16 +6,12 @@ use crate::{
     source::{self, DEFAULT_DPI},
     translate::{Session, Target},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fmt::Write as _,
-    fs::{self, File},
-    io,
+    fs::File,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -105,209 +101,42 @@ fn key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-/// Archive extensions accepted as inputs. Contained documents are extracted
-/// and recognized together with any other input.
+/// Archive extensions accepted as inputs. Each archive opens as one document
+/// whose supported members are its pages.
 pub const ARCHIVES: &[&str] = &["zip"];
 
-fn archive(path: &Path) -> bool {
+pub fn archive(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|s| ARCHIVES.iter().any(|ext| s.eq_ignore_ascii_case(ext)))
 }
 
-/// A folder owned by this process where archives are extracted. Its lock file
-/// stays locked while the process runs, so a later run can tell which leftovers
-/// belong to an attempt that ended without cleanup and remove them.
-struct TempSession {
-    root: PathBuf,
-    lock: PathBuf,
-    _handle: File,
-}
-
-static SESSION: OnceLock<Option<TempSession>> = OnceLock::new();
-
-fn sessions_dir() -> PathBuf {
-    std::env::temp_dir().join("ocr-rs").join("sessions")
-}
-
-/// Whether a path points at a document extracted from an archive.
-pub fn extracted(path: &Path) -> bool {
-    path.starts_with(sessions_dir())
-}
-
-/// Remove extraction folders left behind by earlier runs that ended without
-/// calling [`cleanup`]. A folder whose lock can still be taken has no owner.
-pub fn cleanup_stale() {
-    let base = sessions_dir();
-    let Ok(entries) = fs::read_dir(&base) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
-        {
-            continue;
-        }
-        let Ok(file) = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-        else {
-            continue;
-        };
-        if !matches!(file.try_lock(), Ok(())) {
-            continue;
-        }
-        let _ = fs::remove_file(&path);
-        if let Some(name) = path.file_stem() {
-            let _ = fs::remove_dir_all(base.join(name));
-        }
-    }
-}
-
-fn open_session() -> Result<TempSession> {
-    cleanup_stale();
-    let base = sessions_dir();
-    fs::create_dir_all(&base)?;
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let name = format!("{}-{unique}", std::process::id());
-    // The lock is taken before the folder exists, so another process scanning
-    // for stale sessions can never mistake a folder being created for one.
-    let lock = base.join(format!("{name}.lock"));
-    let handle = File::create(&lock)?;
-    handle.lock()?;
-    let root = base.join(name);
-    fs::create_dir_all(&root)?;
-    Ok(TempSession {
-        root,
-        lock,
-        _handle: handle,
-    })
-}
-
-fn session() -> Result<&'static TempSession> {
-    SESSION
-        .get_or_init(|| open_session().ok())
-        .as_ref()
-        .context(tr(
-            "임시 폴더를 만들 수 없습니다",
-            "Cannot create a temporary folder",
-        ))
-}
-
-/// Remove documents extracted by this process. Call when the application
-/// exits; anything left behind by a crash is removed by [`cleanup_stale`].
-pub fn cleanup() {
-    let Some(Some(session)) = SESSION.get() else {
-        return;
-    };
-    let _ = fs::remove_dir_all(&session.root);
-    let _ = fs::remove_file(&session.lock);
-    let _ = fs::remove_dir(sessions_dir());
-    let _ = fs::remove_dir(std::env::temp_dir().join("ocr-rs"));
-}
-
-/// Extract every supported member of an archive into a cache folder keyed by
-/// the archive's path, size and modification time. Reopening the same archive
-/// reuses the same files instead of adding duplicates to the queue.
-fn unpack(path: &Path) -> Result<Vec<PathBuf>> {
-    let meta = fs::metadata(path)?;
-    let mut digest = Sha256::new();
-    digest.update(path.to_string_lossy().as_bytes());
-    digest.update(meta.len().to_le_bytes());
-    if let Ok(time) = meta.modified()
-        && let Ok(since) = time.duration_since(std::time::UNIX_EPOCH)
-    {
-        digest.update(since.as_nanos().to_le_bytes());
-    }
-    let mut hash = String::new();
-    for byte in digest.finalize() {
-        write!(&mut hash, "{byte:02x}")?;
-    }
-    let dir = session()?.root.join(&hash[..16]);
-    if !dir.join(".complete").is_file() {
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::create_dir_all(&dir)?;
-        let mut zip = ZipArchive::new(File::open(path)?).with_context(|| {
-            message!(
-                "압축 파일 열기 실패 · {}",
-                "Cannot open archive · {}",
-                path.display()
-            )
-        })?;
-        for i in 0..zip.len() {
-            let mut member = zip.by_index(i)?;
-            // Directories, symlinks and paths that escape the folder are skipped.
-            let Some(relative) = member.enclosed_name().filter(|_| member.is_file()) else {
-                continue;
-            };
-            // macOS resource forks share extensions but hold no documents.
-            let name = relative.to_string_lossy();
-            if !source::supported(&relative)
-                || name.split(['/', '\\']).any(|part| part == "__MACOSX")
-            {
-                continue;
-            }
-            let file_name = relative.file_name().unwrap_or_default().to_string_lossy();
-            if file_name.starts_with("._") {
-                continue;
-            }
-            let mut out = File::create(unique(&dir, &file_name))?;
-            io::copy(&mut member, &mut out).with_context(|| {
-                message!(
-                    "압축 해제 실패 · {}",
-                    "Cannot extract · {}",
-                    relative.display()
-                )
-            })?;
-        }
-        File::create(dir.join(".complete"))?;
-    }
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            (path.is_file() && source::supported(&path)).then_some(path)
-        })
-        .collect();
-    files.sort_by(|a, b| key(a).cmp(&key(b)));
-    ensure!(
-        !files.is_empty(),
+/// Check that an archive holds at least one supported document. The archive is
+/// opened as one document, so its members become pages instead of being
+/// extracted into separate files.
+fn check_archive(path: &Path) -> Result<()> {
+    let mut zip = ZipArchive::new(File::open(path)?).with_context(|| {
         message!(
-            "압축 파일에 PDF 또는 이미지가 없습니다 · {}",
-            "The archive contains no PDFs or images · {}",
+            "압축 파일 열기 실패 · {}",
+            "Cannot open archive · {}",
             path.display()
         )
-    );
-    Ok(files)
-}
-
-/// Keep member names readable while preventing collisions between folders.
-fn unique(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path.extension().map(|e| e.to_string_lossy().into_owned());
-    for suffix in 2.. {
-        let name = match &extension {
-            Some(ext) => format!("{stem} ({suffix}).{ext}"),
-            None => format!("{stem} ({suffix})"),
+    })?;
+    for i in 0..zip.len() {
+        let member = zip.by_index(i)?;
+        let Some(relative) = member.enclosed_name().filter(|_| member.is_file()) else {
+            continue;
         };
-        let candidate = dir.join(name);
-        if !candidate.exists() {
-            return candidate;
+        if source::ignored_member(&relative) || !source::supported(&relative) {
+            continue;
         }
+        return Ok(());
     }
-    unreachable!()
+    bail!(message!(
+        "압축 파일에 PDF 또는 이미지가 없습니다 · {}",
+        "The archive contains no PDFs or images · {}",
+        path.display()
+    ))
 }
 
 pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
@@ -328,10 +157,9 @@ pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
                     continue;
                 }
                 if archive(p) {
-                    for member in unpack(p)? {
-                        if seen.insert(key(&member)) {
-                            files.push(member);
-                        }
+                    check_archive(p)?;
+                    if seen.insert(key(p)) {
+                        files.push(p.to_owned());
                     }
                 } else if source::supported(p)
                     && !key(p).ends_with(".ocr.pdf")
@@ -341,10 +169,9 @@ pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
                 }
             }
         } else if archive(&input) {
-            for member in unpack(&input)? {
-                if seen.insert(key(&member)) {
-                    files.push(member);
-                }
+            check_archive(&input)?;
+            if seen.insert(key(&input)) {
+                files.push(input);
             }
         } else if seen.insert(key(&input)) {
             files.push(input);
@@ -438,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn archives_expand_supported_members_once() {
+    fn archives_open_as_one_document() {
         use std::io::Write as _;
         let tmp = tempfile::tempdir().unwrap();
         let archive = tmp.path().join("bundle.zip");
@@ -456,11 +283,21 @@ mod tests {
         }
         writer.finish().unwrap();
         let files = collect(&[archive.clone()], false).unwrap();
-        let names: Vec<_> = files
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["a.pdf", "b.PNG"]);
+        assert_eq!(files, [archive.clone()]);
         assert_eq!(collect(&[archive], false).unwrap(), files);
+    }
+
+    #[test]
+    fn archive_without_documents_is_rejected() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("notes.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("notes.txt", options).unwrap();
+        writer.write_all(b"text").unwrap();
+        writer.finish().unwrap();
+        assert!(collect(&[archive], false).is_err());
     }
 }

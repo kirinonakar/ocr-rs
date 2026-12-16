@@ -46,10 +46,7 @@ enum ModelAction {
 }
 
 fn main() -> Result<()> {
-    ocr_rs::batch::cleanup_stale();
-    let outcome = run();
-    ocr_rs::batch::cleanup();
-    outcome
+    run()
 }
 
 fn run() -> Result<()> {

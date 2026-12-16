@@ -71,6 +71,145 @@ fn translation_label(current: Option<&str>) -> String {
 }
 
 impl Workspace {
+    /// Modal dialog asking for the password of an encrypted PDF.
+    pub fn password_view(&self, w: f32, h: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.ui.theme.palette();
+        let Some(prompt) = self.password.as_ref() else {
+            return div();
+        };
+        let name = prompt
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dots = "•".repeat(prompt.input.chars().count());
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .child(
+                div()
+                    .id("password-scrim")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x17263f4d))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.act(Action::Dismiss, window, cx)),
+                    ),
+            )
+            .child(
+                col()
+                    .id("password-panel")
+                    .absolute()
+                    .w(px(372.))
+                    .left(px((w - 372.) / 2.))
+                    .top(px((h - 236.) / 2.))
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(rgb(pal.divider))
+                    .bg(rgb(pal.surface))
+                    .p(px(22.))
+                    .gap(px(10.))
+                    .occlude()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon(Icon::Shield, 20., pal.accent))
+                            .child(title(pal, tr("PDF 암호", "PDF password")))
+                            .child(spacer())
+                            .child(square(
+                                pal,
+                                "password-close",
+                                Action::Dismiss,
+                                Icon::Close,
+                                true,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        label(
+                            message!(
+                                "{} 파일은 암호가 필요합니다.",
+                                "{} requires a password.",
+                                name
+                            ),
+                            13.,
+                            pal.secondary,
+                        )
+                        .line_height(px(20.))
+                        .truncate(),
+                    )
+                    .when(prompt.failed, |d| {
+                        d.child(label(
+                            tr("암호가 올바르지 않습니다.", "Incorrect password."),
+                            12.,
+                            pal.red,
+                        ))
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .h(px(40.))
+                            .px(px(11.))
+                            .gap(px(2.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(pal.accent))
+                            .bg(rgb(pal.surface))
+                            .when(prompt.input.is_empty(), |d| {
+                                d.child(label(
+                                    tr("암호를 입력하세요", "Enter the password"),
+                                    14.,
+                                    pal.muted,
+                                ))
+                            })
+                            .when(!prompt.input.is_empty(), |d| {
+                                d.child(label(dots, 15., pal.ink).min_w(px(0.)).truncate())
+                            })
+                            .child(div().w(px(1.5)).h(px(18.)).bg(rgb(pal.accent))),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                label(
+                                    tr(
+                                        "입력한 암호는 이 세션 동안만 기억합니다.",
+                                        "The password is kept for this session only.",
+                                    ),
+                                    11.,
+                                    pal.muted,
+                                )
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate(),
+                            )
+                            .child(button(
+                                pal,
+                                Action::Dismiss,
+                                None,
+                                tr("취소", "Cancel"),
+                                Style::Outline,
+                                true,
+                                cx,
+                            ))
+                            .child(button(
+                                pal,
+                                Action::SubmitPassword,
+                                None,
+                                tr("열기", "Open"),
+                                Style::Solid,
+                                !prompt.input.is_empty(),
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
     pub fn menu_view(
         &self,
         which: Menu,
@@ -371,44 +510,52 @@ impl Workspace {
                     ]
                     .map(|(b, s)| item(pal, Action::Boxes(b), s, Icon::Boxes, b == self.boxes, cx)),
                 ),
-            Menu::Save => base
-                .right(px(15.))
-                .top(px(TOOLBAR + tabs + HEAD - 9.))
-                .w(px(245.))
-                .child(group(
-                    pal,
-                    tr("현재 문서 전체 저장", "Save entire document"),
-                ))
-                .children(outputs().map(|(f, name, i)| {
-                    item(pal, Action::Save(f), name, i, false, cx).child(label(
-                        format!(".{}", f.ext()),
-                        12.,
-                        pal.muted,
+            Menu::Save => {
+                let archive = self
+                    .current()
+                    .is_some_and(|e| ocr_rs::batch::archive(&e.path));
+                base.right(px(15.))
+                    .top(px(TOOLBAR + tabs + HEAD - 9.))
+                    .w(px(245.))
+                    .child(group(
+                        pal,
+                        tr("현재 문서 전체 저장", "Save entire document"),
                     ))
-                }))
-                .child(group(pal, tr("현재 페이지", "Current page")))
-                .child(
-                    item(
-                        pal,
-                        Action::SavePng,
-                        tr("HTML 미리보기 PNG", "HTML preview PNG"),
-                        Icon::Bitmap,
-                        false,
-                        cx,
+                    .children(outputs().map(|(f, name, i)| {
+                        item(pal, Action::Save(f), name, i, false, cx).child(label(
+                            format!(".{}", f.ext()),
+                            12.,
+                            pal.muted,
+                        ))
+                    }))
+                    .child(group(pal, tr("현재 페이지", "Current page")))
+                    .child(
+                        item(
+                            pal,
+                            Action::SavePng,
+                            if archive {
+                                tr("HTML 미리보기 PNG 묶음", "HTML preview PNG bundle")
+                            } else {
+                                tr("HTML 미리보기 PNG", "HTML preview PNG")
+                            },
+                            Icon::Bitmap,
+                            false,
+                            cx,
+                        )
+                        .child(label(if archive { ".zip" } else { ".png" }, 12., pal.muted)),
                     )
-                    .child(label(".png", 12., pal.muted)),
-                )
-                .child(
-                    item(
-                        pal,
-                        Action::SavePdf,
-                        tr("HTML 미리보기 PDF", "HTML preview PDF"),
-                        Icon::Doc,
-                        false,
-                        cx,
+                    .child(
+                        item(
+                            pal,
+                            Action::SavePdf,
+                            tr("HTML 미리보기 PDF", "HTML preview PDF"),
+                            Icon::Doc,
+                            false,
+                            cx,
+                        )
+                        .child(label(".pdf", 12., pal.muted)),
                     )
-                    .child(label(".pdf", 12., pal.muted)),
-                ),
+            }
             Menu::Run => {
                 let page = self.current().map_or(1, |e| e.number);
                 base.right(px(15.))

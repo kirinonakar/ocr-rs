@@ -7,19 +7,20 @@ use hayro::{
     hayro_interpret::{
         InterpreterSettings, font::FontQuery, hayro_cmap::CidFamily, util::TransformExt,
     },
-    hayro_syntax::{Pdf, page::Page as PdfPage},
+    hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData, page::Page as PdfPage},
     kurbo::Affine,
     vello_cpu::color::palette::css::WHITE,
 };
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fmt::Write as _,
-    io::Cursor,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
+use zip::ZipArchive;
 
 pub const EXTENSIONS: &[&str] = &[
     "pdf", "png", "jpg", "jpeg", "jfif", "webp", "avif", "bmp", "tif", "tiff", "gif",
@@ -35,6 +36,57 @@ pub fn supported(path: &Path) -> bool {
 enum Content {
     Pdf(Pdf),
     Image(Vec<u8>),
+    /// Supported archive members, in page order.
+    Archive(Vec<Content>),
+}
+
+impl Content {
+    fn count(&self) -> usize {
+        match self {
+            Self::Pdf(pdf) => pdf.pages().len(),
+            Self::Image(_) => 1,
+            Self::Archive(parts) => parts.iter().map(Self::count).sum(),
+        }
+    }
+
+    fn render(&self, number: usize, dpi: u32) -> Result<RgbImage> {
+        match self {
+            Self::Pdf(pdf) => render_pdf(&pdf.pages()[number - 1], dpi),
+            Self::Image(bytes) => decode(bytes),
+            Self::Archive(parts) => {
+                let mut rest = number;
+                for part in parts {
+                    let pages = part.count();
+                    if rest <= pages {
+                        return part.render(rest, dpi);
+                    }
+                    rest -= pages;
+                }
+                anyhow::bail!(message!(
+                    "존재하지 않는 페이지 · {number}",
+                    "Page {number} does not exist"
+                ))
+            }
+        }
+    }
+
+    fn pdf_page(&self, number: usize) -> Option<(&Pdf, usize)> {
+        match self {
+            Self::Pdf(pdf) => Some((pdf, number)),
+            Self::Image(_) => None,
+            Self::Archive(parts) => {
+                let mut rest = number;
+                for part in parts {
+                    let pages = part.count();
+                    if rest <= pages {
+                        return part.pdf_page(rest);
+                    }
+                    rest -= pages;
+                }
+                None
+            }
+        }
+    }
 }
 
 /// A snapshot is used throughout OCR. Exports bind to its hash to prevent a
@@ -60,28 +112,16 @@ impl Source {
         for b in Sha256::digest(&bytes) {
             write!(&mut sha256, "{b:02x}")?;
         }
-        let content = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            || bytes.starts_with(b"%PDF-")
-        {
-            let pdf = Pdf::new(bytes).map_err(|e| {
-                anyhow::anyhow!(message!(
-                    "PDF를 열 수 없습니다 · {e:?}",
-                    "Cannot open PDF · {e:?}"
-                ))
-            })?;
-            ensure!(
-                !pdf.pages().is_empty(),
-                tr("페이지가 없는 PDF입니다", "The PDF contains no pages")
-            );
-            Content::Pdf(pdf)
+        let content = if crate::batch::archive(&path) {
+            read_archive(&path, &bytes).with_context(|| {
+                message!(
+                    "압축 파일 열기 실패 · {}",
+                    "Cannot open archive · {}",
+                    path.display()
+                )
+            })?
         } else {
-            if !is_avif(&bytes) {
-                image::guess_format(&bytes)
-                    .context(tr("지원하지 않는 이미지입니다", "Unsupported image format"))?;
-            }
-            Content::Image(bytes)
+            parse(&path, bytes, &path)?
         };
         Ok(Self {
             content,
@@ -103,10 +143,7 @@ impl Source {
     }
 
     pub fn count(&self) -> usize {
-        match &self.content {
-            Content::Pdf(pdf) => pdf.pages().len(),
-            Content::Image(_) => 1,
-        }
+        self.content.count()
     }
 
     pub fn fingerprint(&self) -> &str {
@@ -120,6 +157,12 @@ impl Source {
         }
     }
 
+    /// PDF backing a page and the page number inside that PDF. Archive members
+    /// can be PDFs, so a page does not always belong to the source PDF itself.
+    pub(crate) fn pdf_page(&self, number: usize) -> Option<(&Pdf, usize)> {
+        self.content.pdf_page(number)
+    }
+
     pub fn render(&self, number: usize, dpi: u32) -> Result<RgbImage> {
         ensure!(
             (1..=self.count()).contains(&number),
@@ -128,11 +171,153 @@ impl Source {
                 "Page {number} does not exist"
             )
         );
-        match &self.content {
-            Content::Pdf(pdf) => render_pdf(&pdf.pages()[number - 1], dpi),
-            Content::Image(bytes) => decode(bytes),
-        }
+        self.content.render(number, dpi)
     }
+}
+
+fn parse(path: &Path, bytes: Vec<u8>, password_path: &Path) -> Result<Content> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        || bytes.starts_with(b"%PDF-")
+    {
+        let pdf = open_pdf(bytes, password_path)?;
+        ensure!(
+            !pdf.pages().is_empty(),
+            tr("페이지가 없는 PDF입니다", "The PDF contains no pages")
+        );
+        Ok(Content::Pdf(pdf))
+    } else {
+        if !is_avif(&bytes) {
+            image::guess_format(&bytes)
+                .context(tr("지원하지 않는 이미지입니다", "Unsupported image format"))?;
+        }
+        Ok(Content::Image(bytes))
+    }
+}
+
+/// Raised when a PDF is encrypted and no valid password is known yet.
+#[derive(Debug)]
+pub struct PasswordRequired;
+
+impl std::fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("암호가 필요한 PDF입니다", "This PDF requires a password"))
+    }
+}
+
+impl std::error::Error for PasswordRequired {}
+
+/// Whether an error chain, including archive context, asks for a password.
+pub fn password_required(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<PasswordRequired>().is_some())
+}
+
+/// Passwords entered in this process, keyed by the absolute document path.
+static PASSWORDS: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn password_key(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Remember a password for this session so preview, OCR and exports can
+/// reopen the same encrypted PDF without asking again.
+pub fn remember_password(path: &Path, password: &str) {
+    PASSWORDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(password_key(path), password.to_owned());
+}
+
+/// Discard a remembered password, e.g. after the document is removed.
+pub fn forget_password(path: &Path) {
+    PASSWORDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&password_key(path));
+}
+
+fn open_pdf(bytes: Vec<u8>, path: &Path) -> Result<Pdf> {
+    let data: PdfData = bytes.into();
+    let key = password_key(path);
+    let remembered = PASSWORDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    match Pdf::new_with_password(data.clone(), remembered.as_deref().unwrap_or("")) {
+        Ok(pdf) => Ok(pdf),
+        Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
+            // A remembered password that no longer works is discarded so the
+            // user is asked again instead of every retry failing silently.
+            if remembered.is_some() {
+                PASSWORDS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+            }
+            Err(PasswordRequired.into())
+        }
+        Err(e) => Err(anyhow::anyhow!(message!(
+            "PDF를 열 수 없습니다 · {e:?}",
+            "Cannot open PDF · {e:?}"
+        ))),
+    }
+}
+
+/// Read every supported archive member as a page source in name order.
+fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    let mut members = Vec::new();
+    for i in 0..zip.len() {
+        let mut member = zip.by_index(i)?;
+        if !member.is_file() {
+            continue;
+        }
+        let Some(relative) = member.enclosed_name() else {
+            continue;
+        };
+        if ignored_member(&relative) || !supported(&relative) {
+            continue;
+        }
+        let mut data = Vec::new();
+        member.read_to_end(&mut data).with_context(|| {
+            message!(
+                "압축 해제 실패 · {}",
+                "Cannot extract · {}",
+                relative.display()
+            )
+        })?;
+        let content = parse(&relative, data, archive).with_context(|| {
+            message!(
+                "압축 파일 항목 열기 실패 · {}",
+                "Cannot open archive member · {}",
+                relative.display()
+            )
+        })?;
+        members.push((relative.to_string_lossy().to_lowercase(), content));
+    }
+    members.sort_by(|a, b| a.0.cmp(&b.0));
+    ensure!(
+        !members.is_empty(),
+        tr(
+            "압축 파일에 PDF 또는 이미지가 없습니다",
+            "The archive contains no PDFs or images"
+        )
+    );
+    Ok(Content::Archive(members.into_iter().map(|(_, c)| c).collect()))
+}
+
+/// macOS resource forks and archive metadata are not documents.
+pub(crate) fn ignored_member(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    name.split(['/', '\\']).any(|part| part == "__MACOSX")
+        || path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("._"))
 }
 
 fn decode(bytes: &[u8]) -> Result<RgbImage> {
@@ -353,8 +538,8 @@ impl Engine {
                 source.count()
             ));
             let mut image = source.render(number, dpi)?;
-            let glyphs = if let Some(pdf) = source.pdf() {
-                let page = &pdf.pages()[number - 1];
+            let glyphs = if let Some((pdf, page_number)) = source.pdf_page(number) {
+                let page = &pdf.pages()[page_number - 1];
                 let glyphs =
                     crate::pdf_text::Glyphs::read(page, pixel_to_pdf(page, dpi)?.inverse(), &image);
                 if skip_pdf_text {
@@ -398,5 +583,40 @@ mod tests {
         assert!(!is_avif(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"));
         assert!(!is_avif(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"));
         assert!(!is_avif(b"ftyp"));
+    }
+
+    #[test]
+    fn archive_members_become_pages() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("pages.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        for (name, shade) in [("b.png", 200u8), ("a.png", 100u8)] {
+            let mut png = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 6, Rgb([shade, 0, 0])))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(name, options).unwrap();
+            writer.write_all(png.get_ref()).unwrap();
+        }
+        writer
+            .start_file("notes.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"text").unwrap();
+        writer.finish().unwrap();
+        let source = Source::open(&archive).unwrap();
+        assert_eq!(source.count(), 2);
+        assert_eq!(
+            source.render(1, 72).unwrap().get_pixel(0, 0),
+            &Rgb([100, 0, 0])
+        );
+        assert_eq!(
+            source.render(2, 72).unwrap().get_pixel(0, 0),
+            &Rgb([200, 0, 0])
+        );
+        assert!(source.render(3, 72).is_err());
+        assert!(source.pdf().is_none());
     }
 }

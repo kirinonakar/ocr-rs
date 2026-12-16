@@ -147,6 +147,12 @@ pub enum Work {
         family: String,
         background: bool,
     },
+    SavePngZip {
+        doc: Arc<Document>,
+        path: PathBuf,
+        family: String,
+        background: bool,
+    },
     SavePdf {
         doc: Arc<Document>,
         number: usize,
@@ -277,6 +283,7 @@ impl ModelWorker {
                 | Work::Install(_)
                 | Work::Save(..)
                 | Work::SavePng { .. }
+                | Work::SavePngZip { .. }
                 | Work::SavePdf { .. }
         ) {
             // File I/O remains available while weights are loading.
@@ -342,6 +349,15 @@ impl Work {
                 background,
             } => {
                 super::png::write(&doc, number, &path, &family, background, control)?;
+                Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
+            }
+            Work::SavePngZip {
+                doc,
+                path,
+                family,
+                background,
+            } => {
+                super::png::write_zip(&doc, &path, &family, background, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
             Work::SavePdf {

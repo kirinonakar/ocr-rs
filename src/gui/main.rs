@@ -20,7 +20,6 @@ use ocr_rs::Assets;
 use state::Workspace;
 
 fn main() {
-    ocr_rs::batch::cleanup_stale();
     let inputs = std::env::args_os()
         .skip(1)
         .map(std::path::PathBuf::from)
@@ -68,7 +67,6 @@ fn main() {
         .detach();
         cx.activate(true);
     });
-    ocr_rs::batch::cleanup();
 }
 
 fn show_error(message: &str) {

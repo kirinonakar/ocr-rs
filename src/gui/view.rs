@@ -209,10 +209,11 @@ impl Workspace {
             .track_scroll(&self.tabs);
         for (i, entry) in self.entries.iter().enumerate() {
             let selected = i == self.selected;
-            let pdf = entry
+            let document = entry
                 .path
                 .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"));
+                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+                || ocr_rs::batch::archive(&entry.path);
             let color = if entry.error.is_some() {
                 pal.red
             } else if selected {
@@ -230,7 +231,11 @@ impl Workspace {
                 .border_color(rgb(if selected { pal.accent } else { pal.backdrop }))
                 .bg(rgb(if selected { pal.surface } else { pal.pale }))
                 .hover(move |d| d.bg(rgb(pal.surface)))
-                .child(icon(if pdf { Icon::Doc } else { Icon::Bitmap }, 15., color))
+                .child(icon(
+                    if document { Icon::Doc } else { Icon::Bitmap },
+                    15.,
+                    color,
+                ))
                 .child(
                     label(entry.name(), 13., color)
                         .min_w(px(0.))
@@ -414,5 +419,8 @@ impl Render for Workspace {
             )
             .child(self.footer())
             .when_some(self.menu, |d, m| d.child(self.menu_view(m, w, h, tabs, cx)))
+            .when(self.password.is_some(), |d| {
+                d.child(self.password_view(w, h, cx))
+            })
     }
 }

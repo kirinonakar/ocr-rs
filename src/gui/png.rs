@@ -7,6 +7,7 @@ use ocr_rs::locale::tr;
 use ocr_rs::message;
 use ocr_rs::{Control, Document, Line, Quad, Source};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::Path;
 use unicode_width::UnicodeWidthChar;
 use windows_sys::Win32::Foundation::{RECT, SIZE};
@@ -481,6 +482,56 @@ pub fn write(
             path.display()
         )
     })
+}
+
+/// Save every recognized page as PNG inside one ZIP archive. The caller chooses
+/// the archive path, so the saved ZIP can be given a different name.
+pub fn write_zip(
+    doc: &Document,
+    path: &Path,
+    family: &str,
+    background: bool,
+    control: &Control,
+) -> Result<()> {
+    let target = std::path::absolute(path)?;
+    ensure!(
+        target != doc.source && !same_file::is_same_file(&doc.source, &target).unwrap_or(false),
+        tr(
+            "원본 파일을 덮어쓸 수 없습니다",
+            "Cannot overwrite the original document"
+        )
+    );
+    ensure!(
+        !doc.pages.is_empty(),
+        tr("페이지 결과가 없습니다", "No page results")
+    );
+    let dir = target
+        .parent()
+        .context(tr("잘못된 출력 경로", "Invalid output path"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut zip = zip::ZipWriter::new(&mut temp);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for page in &doc.pages {
+            control.check()?;
+            let image = render(doc, page.number, family, background, control)?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .with_context(|| {
+                    message!("저장 실패 · {}", "Save failed · {}", target.display())
+                })?;
+            zip.start_file(format!("{:04}.png", page.number), options)?;
+            zip.write_all(png.get_ref())?;
+        }
+        zip.finish()?;
+    }
+    temp.persist(&target).with_context(|| {
+        message!("저장 실패 · {}", "Save failed · {}", target.display())
+    })?;
+    Ok(())
 }
 
 /// Save one page as PDF, matching the positioned HTML preview layout. Over the

@@ -10,10 +10,10 @@ use ocr_rs::locale::Language;
 use ocr_rs::locale::tr;
 use ocr_rs::{
     Assets, Control, Document, Format, Page,
-    batch::{ARCHIVES, Settings, extracted},
+    batch::{self, ARCHIVES, Settings},
     export,
     inference::{Device, Mode},
-    source::EXTENSIONS,
+    source::{EXTENSIONS, forget_password, password_required, remember_password},
 };
 use std::{
     path::{Path, PathBuf},
@@ -81,6 +81,7 @@ pub enum Action {
     CloseAll,
     Toggle(Menu),
     Dismiss,
+    SubmitPassword,
     Github,
     Mode(Mode),
     Device(Device),
@@ -176,6 +177,14 @@ pub struct Editing {
     _blur: Subscription,
 }
 
+/// A password request for an encrypted PDF, shown as a modal dialog.
+pub struct PasswordPrompt {
+    pub path: PathBuf,
+    pub input: String,
+    /// True when the previously submitted password was rejected.
+    pub failed: bool,
+}
+
 pub struct Workspace {
     pub ui: Preferences,
     pub options: ocr_rs::output_options::OutputOptions,
@@ -196,6 +205,9 @@ pub struct Workspace {
     pub selected_block: Option<usize>,
     pub editing: Option<Editing>,
     pub menu: Option<Menu>,
+    pub password: Option<PasswordPrompt>,
+    /// Path whose submitted password is being verified by the preview worker.
+    verifying: Option<PathBuf>,
     pub settings: Settings,
     pub formats: Vec<Format>,
     pub boxes: Boxes,
@@ -286,6 +298,8 @@ impl Workspace {
             selected_block: None,
             editing: None,
             menu: None,
+            password: None,
+            verifying: None,
             settings: Settings {
                 skip_pdf_text: options.skip_pdf_text,
                 translate: options.translate.clone(),
@@ -454,23 +468,33 @@ impl Workspace {
                 }
                 match result {
                     Ok(preview) => {
+                        self.verifying = None;
                         if let Some(entry) = self.entries.get_mut(self.selected) {
                             entry.count = preview.count;
                         }
                         self.preview = Some(preview);
                     }
-                    Err(e) => self.preview_error = Some(format!("{e:#}")),
+                    Err(e) if password_required(&e) => {
+                        if let Some(path) = self.current().map(|e| e.path.clone()) {
+                            let failed = self.verifying.take().as_ref() == Some(&path);
+                            self.preview_error = None;
+                            self.password = Some(PasswordPrompt {
+                                path,
+                                input: String::new(),
+                                failed,
+                            });
+                        } else {
+                            self.preview_error = Some(format!("{e:#}"));
+                        }
+                    }
+                    Err(e) => {
+                        self.verifying = None;
+                        self.preview_error = Some(format!("{e:#}"));
+                    }
                 }
             }
             Event::Files(files) => {
-                // Extracted archive members disappear on exit, so they are
-                // not worth offering in the recent list.
-                let recent: Vec<_> = files
-                    .iter()
-                    .filter(|path| !extracted(path))
-                    .cloned()
-                    .collect();
-                self.options.remember(&recent);
+                self.options.remember(&files);
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }
@@ -516,6 +540,7 @@ impl Workspace {
                 }
             }
             Event::Result(i, result) => {
+                let mut ask = None;
                 if let Some(e) = self.entries.get_mut(i) {
                     e.running = false;
 
@@ -526,10 +551,22 @@ impl Workspace {
                             e.undo = None;
                         }
                         Err(error) if !self.busy.as_ref().is_some_and(Control::cancelled) => {
+                            if password_required(&error) {
+                                ask = Some(e.path.clone());
+                            }
                             e.error = Some(format!("{error:#}"))
                         }
                         Err(_) => {}
                     }
+                }
+                if let Some(path) = ask {
+                    self.selected = i;
+                    self.repreview(cx);
+                    self.password = Some(PasswordPrompt {
+                        path,
+                        input: String::new(),
+                        failed: false,
+                    });
                 }
             }
             Event::Finish(result) => {
@@ -568,6 +605,67 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Route typing to the password dialog while it is open.
+    fn password_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if self.password.is_none() {
+            return;
+        }
+        let modifiers = keystroke.modifiers;
+        match keystroke.key.as_str() {
+            "escape" => {
+                self.password = None;
+                self.verifying = None;
+            }
+            "enter" => {
+                self.submit_password(cx);
+                return;
+            }
+            "backspace" if !modifiers.control => {
+                if let Some(prompt) = self.password.as_mut() {
+                    prompt.input.pop();
+                }
+            }
+            "v" if modifiers.control => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    if let Some(prompt) = self.password.as_mut() {
+                        prompt.input.extend(text.chars().filter(|c| !c.is_control()));
+                    }
+                }
+            }
+            _ if !modifiers.control && !modifiers.alt => {
+                if let Some(text) = &keystroke.key_char {
+                    if let Some(prompt) = self.password.as_mut() {
+                        prompt.input.extend(text.chars().filter(|c| !c.is_control()));
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn submit_password(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.password.take() else {
+            return;
+        };
+        if prompt.input.is_empty() {
+            self.password = Some(prompt);
+            return;
+        }
+        remember_password(&prompt.path, &prompt.input);
+        if let Some(entry) = self.entries.get_mut(self.selected) {
+            entry.error = None;
+        }
+        // The preview worker verifies the password; a wrong one reopens the
+        // dialog with an error message.
+        if self.current().is_some_and(|e| e.path == prompt.path) {
+            self.repreview(cx);
+            self.verifying = Some(prompt.path);
+        }
+        cx.notify();
+    }
+
     fn repreview(&mut self, cx: &mut Context<Self>) {
         self.ticket += 1;
         self.editing = None;
@@ -576,6 +674,8 @@ impl Workspace {
             cx.drop_image(old.image, None);
         }
         self.preview_error = None;
+        self.password = None;
+        self.verifying = None;
         self.selected_block = None;
         self.zoom = 0;
         self.preview_scroll.set_offset(point(px(0.), px(0.)));
@@ -793,7 +893,11 @@ impl Workspace {
         let menu = self.menu.take();
         let busy = self.busy.is_some();
         match action {
-            Dismiss => {}
+            Dismiss => {
+                self.password = None;
+                self.verifying = None;
+            }
+            SubmitPassword => self.submit_password(cx),
             Github => {
                 cx.open_url(GITHUB);
                 self.menu = Some(Menu::About);
@@ -929,6 +1033,7 @@ impl Workspace {
             }
             Open | Folder if !busy => self.pick(action, window, cx),
             Remove(i) if !busy && i < self.entries.len() => {
+                forget_password(&self.entries[i].path);
                 self.entries.remove(i);
                 if self.selected > i {
                     self.selected -= 1;
@@ -937,6 +1042,9 @@ impl Workspace {
                 self.repreview(cx);
             }
             CloseAll if !busy => {
+                for entry in &self.entries {
+                    forget_password(&entry.path);
+                }
                 self.entries.clear();
                 self.selected = 0;
                 self.repreview(cx);
@@ -1079,12 +1187,18 @@ impl Workspace {
                 }
                 Action::SavePng => {
                     if let Some(doc) = &doc {
+                        let archive = batch::archive(&doc.source);
+                        let (ext, filter) = if archive {
+                            ("zip", tr("ZIP 압축", "ZIP archive"))
+                        } else {
+                            ("png", tr("PNG 이미지", "PNG image"))
+                        };
                         let name = format!(
-                            "{}.ocr.png",
+                            "{}.ocr.{ext}",
                             doc.source.file_stem().unwrap_or_default().to_string_lossy()
                         );
                         dialog
-                            .add_filter(tr("PNG 이미지", "PNG image"), &["png"])
+                            .add_filter(filter, &[ext])
                             .set_file_name(name)
                             .save_file()
                             .await
@@ -1150,21 +1264,26 @@ impl Workspace {
                         }
                         Action::SavePng => {
                             if let Some(doc) = doc {
-                                if path.extension().is_none() {
+                                let archive = batch::archive(&doc.source);
+                                if archive {
+                                    if !path
+                                        .extension()
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                                    {
+                                        path.set_extension("zip");
+                                    }
+                                } else if path.extension().is_none() {
                                     path.set_extension("png");
                                 }
                                 let number = s.current().map_or(1, |e| e.number);
                                 let family = s.output_font().family.to_string();
-                                s.launch(
-                                    Work::SavePng {
-                                        doc,
-                                        number,
-                                        path,
-                                        family,
-                                        background: s.html_background,
-                                    },
-                                    tr("저장 중", "Saving…"),
-                                );
+                                let background = s.html_background;
+                                let work = if archive {
+                                    Work::SavePngZip { doc, path, family, background }
+                                } else {
+                                    Work::SavePng { doc, number, path, family, background }
+                                };
+                                s.launch(work, tr("저장 중", "Saving…"));
                             }
                         }
                         Action::SavePdf => {
@@ -1196,6 +1315,10 @@ impl Workspace {
     }
 
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.password.is_some() {
+            self.password_key(event, cx);
+            return;
+        }
         let key = &event.keystroke;
         let action = match (key.modifiers.control, key.key.as_str()) {
             (true, ",") => Action::Toggle(Menu::Interface),
