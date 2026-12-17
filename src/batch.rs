@@ -34,6 +34,7 @@ pub(crate) fn protect<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
 pub struct Settings {
     pub device: Device,
     pub mode: Mode,
+    pub use_layout_deform: bool,
     pub skip_pdf_text: bool,
     pub dpi: u32,
     pub max_tokens: usize,
@@ -48,6 +49,7 @@ impl Default for Settings {
         Self {
             device: Device::Auto,
             mode: Mode::Auto,
+            use_layout_deform: false,
             skip_pdf_text: false,
             dpi: DEFAULT_DPI,
             max_tokens: 4096,
@@ -77,7 +79,9 @@ impl Settings {
             tr("DPI 범위는 72–600입니다", "DPI must be between 72 and 600")
         );
         self.check_translator(assets)?;
-        Engine::new(assets, self.device, self.mode, self.max_tokens, control)
+        let mut engine = Engine::new(assets, self.device, self.mode, self.max_tokens, control)?;
+        engine.set_use_layout_deform(self.use_layout_deform);
+        Ok(engine)
     }
 }
 
@@ -119,6 +123,7 @@ impl RecoveringEngine {
             },
             |model| {
                 model.set_mode(options.mode)?;
+                model.set_use_layout_deform(options.use_layout_deform);
                 model.set_limit(options.max_tokens)?;
                 run(model)
             },
@@ -365,6 +370,7 @@ impl Job {
         on_page: impl Fn(&Page),
     ) -> Result<Document> {
         let source = Source::open(&self.path)?;
+        engine.set_use_layout_deform(options.use_layout_deform);
         let mut doc = engine.run_filtered(
             &source,
             options.dpi,

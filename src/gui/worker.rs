@@ -139,6 +139,7 @@ impl Input {
         }
         let native = engine.context(tr("모델 준비 실패", "Model not ready"))?;
         native.set_mode(settings.mode)?;
+        native.set_use_layout_deform(settings.use_layout_deform);
         let source = Source::open(&self.path)?;
         let previous = self.cached.filter(|d| {
             d.translated.is_none()
@@ -479,6 +480,7 @@ impl Work {
                     .as_ref()
                     .and_then(|d| d.pages.get(number - 1))
                     .cloned();
+                engine.set_use_layout_deform(settings.use_layout_deform);
                 let mut page = engine.correct_with_source(
                     &doc,
                     number,
@@ -515,6 +517,7 @@ impl Work {
             } => {
                 let engine = engine.context(tr("모델 준비 실패", "Model not ready"))?;
                 engine.set_mode(settings.mode)?;
+                engine.set_use_layout_deform(settings.use_layout_deform);
                 let source = Source::open(&doc.source)?;
                 if source.fingerprint() != doc.source_sha256 || source.count() != doc.total_pages {
                     anyhow::bail!(tr(

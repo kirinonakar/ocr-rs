@@ -16,6 +16,7 @@ pub struct Engine {
     recognizer: Recognizer,
     mode: Mode,
     max_tokens: usize,
+    use_layout_deform: bool,
 }
 
 impl Engine {
@@ -67,7 +68,13 @@ impl Engine {
             recognizer,
             mode,
             max_tokens,
+            use_layout_deform: false,
         })
+    }
+
+    /// Enable PP-DocLayoutV4 page rectification in Auto mode.
+    pub fn set_use_layout_deform(&mut self, enabled: bool) {
+        self.use_layout_deform = enabled;
     }
 
     pub fn backend(&self) -> &str {
@@ -113,7 +120,7 @@ impl Engine {
                 "{number}쪽 · PP-DocLayoutV4 분석 중",
                 "Page {number} · Analyzing layout with PP-DocLayoutV4"
             ));
-            layout.detect(image)?
+            layout.detect(image, self.use_layout_deform)?
         } else {
             (vec![Region::whole(image, self.mode)], None)
         };

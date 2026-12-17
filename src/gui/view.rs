@@ -251,6 +251,14 @@ impl Workspace {
                 pal.secondary
             };
             let tab = press(("tab", i), Action::Select(i), true, cx)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let x = f32::from(event.position.x) as u32;
+                        this.act(Action::Toggle(Menu::FileTab { index: i, x }), window, cx);
+                    }),
+                )
                 .h_full()
                 .px(px(13.))
                 .max_w(px(243.))

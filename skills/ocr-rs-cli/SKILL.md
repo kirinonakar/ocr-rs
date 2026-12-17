@@ -34,6 +34,7 @@ Pass absolute paths as separate arguments. Use `--device auto` for GPU with CPU 
 
 - Single-file Markdown, TXT and JSON go to stdout unless an output path or folder is given. Use `-q` to suppress progress. Read stderr for errors.
 - Use `-o` for one file and one format. Use `-d` and comma-separated formats for separate exports. Batch stdout lists the actual output paths, including collision suffixes.
+- Use `--use-layout-deform` in auto mode for rotated, skewed or perspective-distorted scans. It is off by default.
 - Use `--skip-pdf-text` for mixed PDFs when only raster or outlined text should be recognized. The original PDF text remains in a searchable PDF export.
 - Use Markdown for structured content, JSON for pixel coordinates, HTML for positioned OCR without a copy of the original image, and PDF for an invisible searchable layer over the original. For PDF input the overlay preserves the other pages even when `--pages` selects a subset.
 - Check `$LASTEXITCODE` immediately. A nonzero exit can include partial success. Inspect per-file diagnostics and already written outputs before retrying. Avoid overwrites unless explicitly requested.

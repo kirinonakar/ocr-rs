@@ -10,6 +10,7 @@ use std::{
 #[serde(default)]
 pub struct OutputOptions {
     pub font: Option<String>,
+    pub use_layout_deform: bool,
     pub skip_pdf_text: bool,
     pub translation_language: Target,
     pub translation_enabled: bool,
@@ -56,6 +57,8 @@ fn history_is_bounded_deduplicated_and_saved_with_the_font() {
     let dir = tempfile::tempdir().unwrap();
     let mut prefs = OutputOptions::default();
     assert_eq!(prefs.family(), "Noto Sans CJK JP");
+    assert!(!prefs.use_layout_deform);
+    prefs.use_layout_deform = true;
     prefs.font = Some("Example".into());
     for i in 0..15 {
         prefs.remember(&[PathBuf::from(i.to_string())]);
@@ -63,6 +66,7 @@ fn history_is_bounded_deduplicated_and_saved_with_the_font() {
     prefs.remember(&[PathBuf::from("9")]);
     prefs.save(dir.path()).unwrap();
     let loaded = OutputOptions::read(dir.path());
+    assert!(loaded.use_layout_deform);
     assert_eq!(loaded.recent.len(), 12);
     assert_eq!(loaded.recent[0], PathBuf::from("9"));
     assert_eq!(loaded.family(), "Example");

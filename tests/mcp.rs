@@ -112,6 +112,8 @@ fn handshake_list_status_and_allow_root() {
     );
     for tool in &tools["tools"].as_array().unwrap()[2..4] {
         let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["use_layout_deform"]["type"], "boolean");
+        assert_eq!(properties["use_layout_deform"]["default"], false);
         assert_eq!(properties["translate"]["type"], "string");
         assert!(properties["translate"].get("default").is_none());
         assert_eq!(properties["max_chars"]["default"], 32_000);

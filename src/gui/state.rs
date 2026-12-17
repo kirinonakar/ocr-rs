@@ -63,12 +63,49 @@ pub enum Menu {
     Models,
     Batch,
     Files,
+    FileTab { index: usize, x: u32 },
     Interface,
     Region,
     Fonts,
     Translate,
     Recent,
     About,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TabGroup {
+    Right,
+    Left,
+    Others,
+}
+
+impl TabGroup {
+    pub fn remaining(self, index: usize, len: usize) -> Option<std::ops::Range<usize>> {
+        if index >= len {
+            return None;
+        }
+        let keep = match self {
+            Self::Right => 0..index + 1,
+            Self::Left => index..len,
+            Self::Others => index..index + 1,
+        };
+        (keep.len() < len).then_some(keep)
+    }
+
+    fn close(self, index: usize, entries: &mut Vec<Entry>, selected: &mut usize) -> bool {
+        let Some(keep) = self.remaining(index, entries.len()) else {
+            return false;
+        };
+        let changed = !keep.contains(selected);
+        *selected = if changed { index } else { *selected } - keep.start;
+        for entry in entries.drain(keep.end..) {
+            forget_password(&entry.path);
+        }
+        for entry in entries.drain(..keep.start) {
+            forget_password(&entry.path);
+        }
+        changed
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +117,7 @@ pub enum Action {
     Batch,
     Cancel,
     CloseAll,
+    CloseTabs(usize, TabGroup),
     Toggle(Menu),
     Dismiss,
     SubmitPassword,
@@ -104,6 +142,7 @@ pub enum Action {
     Font(Option<usize>),
     Recent(usize),
     ClearRecent,
+    ToggleLayoutDeform,
     SkipPdfText,
     TranslationLanguage(usize),
     ToggleTranslation,
@@ -378,6 +417,7 @@ impl Workspace {
             password: None,
             verifying: None,
             settings: Settings {
+                use_layout_deform: options.use_layout_deform,
                 skip_pdf_text: options.skip_pdf_text,
                 translate: options.translation_target(),
                 ..Settings::default()
@@ -1047,9 +1087,14 @@ impl Workspace {
                 }
                 self.menu = Some(Menu::Interface);
             }
-            SkipPdfText if !busy => {
-                self.settings.skip_pdf_text = !self.settings.skip_pdf_text;
-                self.options.skip_pdf_text = self.settings.skip_pdf_text;
+            ToggleLayoutDeform | SkipPdfText if !busy => {
+                if matches!(action, ToggleLayoutDeform) {
+                    self.settings.use_layout_deform = !self.settings.use_layout_deform;
+                    self.options.use_layout_deform = self.settings.use_layout_deform;
+                } else {
+                    self.settings.skip_pdf_text = !self.settings.skip_pdf_text;
+                    self.options.skip_pdf_text = self.settings.skip_pdf_text;
+                }
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }
@@ -1202,6 +1247,13 @@ impl Workspace {
                 }
                 self.selected = self.selected.min(self.entries.len().saturating_sub(1));
                 self.repreview(cx);
+            }
+            CloseTabs(index, group) if !busy => {
+                if group.close(index, &mut self.entries, &mut self.selected) {
+                    self.repreview(cx);
+                } else if !self.entries.is_empty() {
+                    self.tabs.scroll_to_item(self.selected);
+                }
             }
             CloseAll if !busy => {
                 for entry in &self.entries {
@@ -1536,6 +1588,34 @@ fn mcp_config(cli: &Path, models: &Path, toml: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_tabs_relative_to_context_tab() {
+        use TabGroup::*;
+        for (group, selected, expected, active) in [
+            (Right, 0, "abc", 0),
+            (Right, 4, "abc", 2),
+            (Left, 4, "cde", 2),
+            (Left, 0, "cde", 0),
+            (Others, 2, "c", 0),
+            (Others, 3, "c", 0),
+        ] {
+            let mut entries: Vec<_> = ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .map(|name| Entry::new(name.into()))
+                .collect();
+            let mut current = selected;
+            let changed = group.close(2, &mut entries, &mut current);
+            assert_eq!(current, active);
+            assert_eq!(changed, selected != 2 && entries[current].name() == "c");
+            let names = entries.iter().map(Entry::name).collect::<String>();
+            assert_eq!(names, expected);
+        }
+        assert!(Left.remaining(0, 3).is_none());
+        assert!(Right.remaining(2, 3).is_none());
+        assert!(Others.remaining(0, 1).is_none());
+        assert!(Others.remaining(3, 3).is_none());
+    }
 
     fn page(number: usize) -> Document {
         Document {

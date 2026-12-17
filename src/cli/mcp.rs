@@ -190,6 +190,7 @@ fn build_tools() -> Vec<Tool> {
     let options = json!({
         "device":{"type":"string","enum":["auto","cpu","gpu"],"default":"auto"},
         "mode":{"type":"string","enum":["auto","text","formula","table","chart","spotting","seal"],"default":"auto","description":"Auto detects regions. Other modes process the entire page."},
+        "use_layout_deform":{"type":"boolean","default":false,"description":"Correct page rotation, skew and perspective in auto mode"},
         "skip_pdf_text":{"type":"boolean","default":false,"description":"Skip existing visible PDF text"},
         "dpi":{"type":"integer","minimum":72,"maximum":600,"default":180},
         "pages":{"type":"string","description":"One-based page ranges, e.g. 1,3-5,8-"},
@@ -268,6 +269,7 @@ struct Arguments {
     device: Device,
     mode: Mode,
     dpi: Option<u32>,
+    use_layout_deform: bool,
     skip_pdf_text: bool,
     pages: Option<String>,
     translate: Option<Target>,
@@ -543,6 +545,7 @@ impl Worker {
             mode: args.mode,
             pages: args.pages,
             translate: args.translate,
+            use_layout_deform: args.use_layout_deform,
             skip_pdf_text: args.skip_pdf_text,
             dpi: args.dpi.unwrap_or(defaults.dpi),
             max_tokens: args.max_tokens.unwrap_or(defaults.max_tokens),

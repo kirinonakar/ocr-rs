@@ -21,6 +21,9 @@ pub struct Ocr {
     /// auto segments the page with PP-DocLayoutV4. Other modes apply to the whole page.
     #[arg(long, value_enum, default_value = "auto")]
     mode: Mode,
+    /// Correct page rotation, skew and perspective in auto mode
+    #[arg(long, alias = "use_layout_deform")]
+    use_layout_deform: bool,
     /// PDF rendering resolution
     #[arg(long, default_value_t=DEFAULT_DPI,value_parser=clap::value_parser!(u32).range(72..=600))]
     dpi: u32,
@@ -60,6 +63,24 @@ pub struct Ocr {
     /// Suppress progress messages
     #[arg(short, long)]
     pub quiet: bool,
+}
+
+#[test]
+fn layout_deform_is_opt_in() {
+    use clap::Parser;
+    for (flag, expected) in [
+        (None, false),
+        (Some("--use-layout-deform"), true),
+        (Some("--use_layout_deform"), true),
+    ] {
+        let args =
+            super::Args::try_parse_from(["ocr-rs-cli", "ocr", "scan.png"].into_iter().chain(flag))
+                .unwrap();
+        let super::Command::Ocr(ocr) = args.command else {
+            unreachable!()
+        };
+        assert_eq!(ocr.use_layout_deform, expected);
+    }
 }
 
 impl Ocr {
@@ -113,6 +134,7 @@ impl Ocr {
             device: self.device,
             mode: self.mode,
             dpi: self.dpi,
+            use_layout_deform: self.use_layout_deform,
             skip_pdf_text: self.skip_pdf_text,
             max_tokens: self.max_tokens,
             pages: self.pages,

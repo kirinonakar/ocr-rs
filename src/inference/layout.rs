@@ -107,7 +107,11 @@ impl Layout {
         Ok(builder.commit_from_file(assets.root.join(name))?)
     }
 
-    pub fn detect(&mut self, image: &RgbImage) -> Result<(Vec<Region>, Option<Rectify>)> {
+    pub fn detect(
+        &mut self,
+        image: &RgbImage,
+        use_layout_deform: bool,
+    ) -> Result<(Vec<Region>, Option<Rectify>)> {
         const SIDE: usize = 800;
         let w = image.width() as f32;
         let h = image.height() as f32;
@@ -136,12 +140,17 @@ impl Layout {
         let (_, queries) = outputs[2].try_extract_tensor::<i64>()?;
         let (_, rel) = outputs[3].try_extract_tensor::<f32>()?;
         let (_, next) = outputs[4].try_extract_tensor::<f32>()?;
-        let (shape, warp) = outputs[5].try_extract_tensor::<f32>()?;
-        if super::trace() {
-            eprintln!("warp {shape:?} {:?}", warp.get(..5));
-        }
-        let params = <[f32; 5]>::try_from(warp).context("Invalid V4 warp parameters")?;
-        let correction = Rectify::new(w, h, params);
+        // Gate the page and its region coordinates together.
+        let correction = if use_layout_deform {
+            let (shape, warp) = outputs[5].try_extract_tensor::<f32>()?;
+            if super::trace() {
+                eprintln!("warp {shape:?} {:?}", warp.get(..5));
+            }
+            let params = <[f32; 5]>::try_from(warp).context("Invalid V4 warp parameters")?;
+            Rectify::new(w, h, params)
+        } else {
+            None
+        };
         let stride = queries.len();
         ensure!(
             stride == 300
@@ -330,6 +339,8 @@ pub(super) fn crop(image: &RgbImage, region: Region) -> (RgbImage, Quad) {
 #[ignore = "requires installed layout model and runtime"]
 fn installed_layout() -> Result<()> {
     let mut layout = Layout::new(&Assets::new(None)?)?;
-    layout.detect(&RgbImage::new(360, 640))?;
+    let image = RgbImage::new(360, 640);
+    assert!(layout.detect(&image, false)?.1.is_none());
+    layout.detect(&image, true)?;
     Ok(())
 }

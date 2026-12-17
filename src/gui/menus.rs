@@ -241,6 +241,8 @@ impl Workspace {
         let top = px(TOOLBAR - 7.);
         let panel = match which {
             Menu::Interface => base
+                .max_h(px(h - TOOLBAR))
+                .overflow_y_scroll()
                 .right(px(168.))
                 .top(top)
                 .w(px(296.))
@@ -286,7 +288,15 @@ impl Workspace {
                     false,
                     cx,
                 ))
-                .child(group(pal, tr("PDF 인식", "PDF recognition")))
+                .child(group(pal, tr("인식", "Recognition")))
+                .child(item(
+                    pal,
+                    Action::ToggleLayoutDeform,
+                    tr("자동 분석 시 문서 왜곡 보정", "Rectify pages in auto layout"),
+                    Icon::Doc,
+                    self.settings.use_layout_deform,
+                    cx,
+                ))
                 .child(item(
                     pal,
                     Action::SkipPdfText,
@@ -609,6 +619,30 @@ impl Workspace {
                             cx,
                         ))
                     })
+            }
+            Menu::FileTab { index, x } => {
+                let actions = [
+                    (TabGroup::Right, Icon::Right, tr("오른쪽 탭 닫기", "Close tabs to the right")),
+                    (TabGroup::Left, Icon::Left, tr("왼쪽 탭 닫기", "Close tabs to the left")),
+                    (TabGroup::Others, Icon::Close, tr("다른 탭 닫기", "Close other tabs")),
+                ];
+                base.left(px((x as f32).min(w - 233.).max(0.)))
+                    .top(px(TOOLBAR + tabs - 4.))
+                    .children(actions.into_iter().map(|(group, symbol, caption)| {
+                        let enabled = self.busy.is_none()
+                            && group.remaining(index, self.entries.len()).is_some();
+                        button(
+                            pal,
+                            Action::CloseTabs(index, group),
+                            Some(symbol),
+                            caption,
+                            Style::Quiet,
+                            enabled,
+                            cx,
+                        )
+                        .w_full()
+                        .justify_start()
+                    }))
             }
             Menu::Files => base
                 .left(px(12.))

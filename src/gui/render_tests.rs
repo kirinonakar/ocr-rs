@@ -146,9 +146,13 @@ fn start_and_settings() -> Result<()> {
         assert!(!s.fonts.is_empty());
         s.act(Action::Font(Some(0)), w, cx);
         assert_eq!(s.output_font().family.as_ref(), s.fonts[0].as_str());
+        assert!(!s.settings.use_layout_deform);
+        s.act(Action::ToggleLayoutDeform, w, cx);
+        assert!(s.settings.use_layout_deform);
         s.act(Action::SkipPdfText, w, cx);
         let saved = ocr_rs::output_options::OutputOptions::read(root.path());
         assert_eq!(saved.font, s.options.font);
+        assert!(saved.use_layout_deform);
         assert!(saved.skip_pdf_text);
     })?;
     handle.update(&mut cx, |s, w, cx| s.act(Action::Dismiss, w, cx))?;
