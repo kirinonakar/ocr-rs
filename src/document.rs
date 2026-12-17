@@ -152,7 +152,73 @@ pub struct Block {
     pub bars: Vec<Bar>,
 }
 
+/// A vertical block has one narrow column per line, so a two-column block fits
+/// only two horizontal characters per line. Widen it to at least a few columns
+/// while staying inside the page.
+fn widened(block: &Block, frame: Quad) -> Quad {
+    let [left, top, right, bottom] = block.quad.bounds();
+    let width = right - left;
+    // Column width comes from the line boxes, so a user resized or already
+    // widened box is never widened a second time.
+    let column = block
+        .lines
+        .iter()
+        .map(|line| line.quad.dimensions().0)
+        .fold(0., f32::max);
+    let wanted = (column * 4.).max(width);
+    if wanted <= width + 0.5 {
+        return block.quad;
+    }
+    let [frame_left, _, frame_right, _] = frame.bounds();
+    let width = wanted.min(frame_right - frame_left);
+    let center = (left + right) * 0.5;
+    let left = (center - width * 0.5).clamp(frame_left, (frame_right - width).max(frame_left));
+    Quad::rect(left, top, width, bottom - top)
+}
+
 impl Block {
+    /// A translation is one passage even when OCR split it across several
+    /// line boxes. Use the actual text (including user-entered newlines)
+    /// instead of the approximate splits retained for source coordinates.
+    pub fn paragraph_bounds(&self, translated: bool, frame: Quad) -> Option<Quad> {
+        if self.table.is_some()
+            || self.is_formula()
+            || matches!(
+                self.kind.as_str(),
+                "chart" | "image" | "header_image" | "footer_image"
+            )
+            || self.text.trim().is_empty()
+            || (!translated && !self.text.contains('\n'))
+        {
+            return None;
+        }
+        let vertical = self.kind == "vertical_text"
+            || (!self.lines.is_empty()
+                && self.lines.iter().all(|line| {
+                    let (w, h) = line.quad.dimensions();
+                    h > w * 1.7 && line.text.chars().count() > 1
+                }));
+        if vertical && !translated {
+            return None;
+        }
+        // Keep the specialized renderers for annotations and equations.
+        if self.text.contains("\\begin{")
+            || crate::inline::pieces(&self.text)
+                .iter()
+                .any(|part| !matches!(part, crate::inline::Piece::Text(_)))
+            || crate::math::runs(&self.text, false)
+                .iter()
+                .any(|part| matches!(part, crate::math::Run::Math(_)))
+        {
+            return None;
+        }
+        Some(if vertical {
+            widened(self, frame)
+        } else {
+            self.quad
+        })
+    }
+
     pub fn is_formula(&self) -> bool {
         matches!(self.kind.as_str(), "display_formula" | "inline_formula")
     }
@@ -466,6 +532,27 @@ mod tests {
             translated: None,
         }
     }
+    #[test]
+    fn wrap_passages_without_repositioning_special_content() {
+        let frame = Quad::rect(0., 0., 100., 100.);
+        let mut block = sample().pages.remove(0).blocks.remove(0);
+        assert_eq!(block.paragraph_bounds(true, frame), None);
+        block.table = None;
+        block.kind = "text".into();
+        block.edit("제목\n\n두 번째 줄이 더 깁니다").unwrap();
+        assert_eq!(block.paragraph_bounds(false, frame), Some(block.quad));
+        block.text = "한 줄로 번역되어도 기존 글줄 개수에 맞춰 자르지 않습니다".into();
+        assert_eq!(block.paragraph_bounds(true, frame), Some(block.quad));
+        assert_eq!(block.paragraph_bounds(false, frame), None);
+        for kind in ["chart", "display_formula", "image"] {
+            block.kind = kind.into();
+            assert_eq!(block.paragraph_bounds(true, frame), None);
+        }
+        block.kind = "text".into();
+        block.text = "H<sub>2</sub>O\n$E=mc^2$".into();
+        assert_eq!(block.paragraph_bounds(true, frame), None);
+    }
+
     #[test]
     fn joins_three_pages_and_keeps_source() {
         let mut doc = sample();

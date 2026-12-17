@@ -10,7 +10,7 @@ use gpui::{
     App, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, TextAlign, TextRun,
     Window, WrappedLine, canvas, div, img, point, prelude::*, px, rgb, rgba,
 };
-use ocr_rs::{Block, Line, Quad};
+use ocr_rs::{Line, Quad};
 
 struct Span {
     text: SharedString,
@@ -65,8 +65,9 @@ impl Span {
     }
 }
 
-/// One merged (translated) vertical passage drawn as wrapped horizontal text.
+/// Shape one region at a common size, preserving explicit line breaks.
 struct Paragraph {
+    bold: bool,
     text: SharedString,
     bounds: [f32; 4],
 }
@@ -76,7 +77,7 @@ impl Paragraph {
     /// fit the block, so a translated passage is never clipped.
     fn paint(
         &self,
-        face: gpui::Font,
+        mut face: gpui::Font,
         origin: gpui::Point<gpui::Pixels>,
         sx: f32,
         sy: f32,
@@ -89,100 +90,73 @@ impl Paragraph {
         if width < 1. || height < 1. || self.text.is_empty() {
             return;
         }
-        let run = [TextRun {
-            len: self.text.len(),
-            font: face,
-            color: rgb(INK_ON_PAPER).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-        const LINE_HEIGHT: f32 = 1.3;
-        let shape = |size: f32, window: &mut Window| -> Vec<WrappedLine> {
-            window
-                .text_system()
-                .shape_text(self.text.clone(), px(size), &run, Some(px(width)), None)
-                .map(|lines| lines.into_vec())
-                .unwrap_or_default()
-        };
-        let fits = |lines: &[WrappedLine], size: f32| -> f32 {
-            let spacing = px(size * LINE_HEIGHT);
-            lines
-                .iter()
-                .map(|line| f32::from(line.size(spacing).height))
-                .sum()
-        };
-        let mut low = 1.0f32;
-        let mut high = width.min(height).max(1.);
-        let mut chosen: Option<(f32, Vec<WrappedLine>)> = None;
-        for _ in 0..12 {
-            let mid = (low + high) * 0.5;
-            let shaped = shape(mid, window);
-            if fits(&shaped, mid) <= height + 0.5 {
-                chosen = Some((mid, shaped));
-                low = mid;
-            } else {
-                high = mid;
-            }
+        if self.bold {
+            face.weight = FontWeight::BOLD;
         }
-        let (size, lines) = chosen.unwrap_or_else(|| (1., shape(1., window)));
-        let spacing = px(size * LINE_HEIGHT);
+        let (spacing, lines) = fit_paragraph(self.text.clone(), face, width, height, window);
         let mut at = origin + point(px(x * sx), px(y * sy));
         let area = gpui::Bounds::new(at, gpui::size(px(width), px(height)));
-        for line in &lines {
-            let _ = line.paint(at, spacing, TextAlign::Left, Some(area), window, cx);
-            at.y += line.size(spacing).height;
+        window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+            for line in &lines {
+                let _ = line.paint(at, spacing, TextAlign::Left, Some(area), window, cx);
+                at.y += line.size(spacing).height;
+            }
+        });
+    }
+}
+
+pub(super) fn fit_paragraph(
+    text: SharedString,
+    face: gpui::Font,
+    width: f32,
+    height: f32,
+    window: &mut Window,
+) -> (gpui::Pixels, Vec<WrappedLine>) {
+    let run = [TextRun {
+        len: text.len(),
+        font: face,
+        color: rgb(INK_ON_PAPER).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    const LINE_HEIGHT: f32 = 1.3;
+    let shape = |size: f32, window: &mut Window| -> Vec<WrappedLine> {
+        window
+            .text_system()
+            .shape_text(text.clone(), px(size), &run, Some(px(width)), None)
+            .map(|lines| lines.into_vec())
+            .unwrap_or_default()
+    };
+    let total_height = |lines: &[WrappedLine], size: f32| -> f32 {
+        let spacing = px(size * LINE_HEIGHT);
+        lines
+            .iter()
+            .map(|line| f32::from(line.size(spacing).height))
+            .sum()
+    };
+    let mut low = 1.0f32;
+    let mut high = width.min(height / LINE_HEIGHT).max(1.);
+    let mut chosen: Option<(f32, Vec<WrappedLine>)> = None;
+    for _ in 0..12 {
+        let mid = (low + high) * 0.5;
+        let shaped = shape(mid, window);
+        if !shaped.is_empty() && total_height(&shaped, mid) <= height {
+            chosen = Some((mid, shaped));
+            low = mid;
+        } else {
+            high = mid;
         }
     }
+    let (size, lines) = chosen.unwrap_or_else(|| (1., shape(1., window)));
+    let spacing = px(size * LINE_HEIGHT);
+    (spacing, lines)
 }
 
 const INK_ON_PAPER: u32 = 0x152339;
 
-/// Minimum characters per line for merged (translated) vertical text.
-const MERGED_COLUMNS: f32 = 4.;
-
 /// Edge of a selected block's resize handle, in screen pixels.
 const HANDLE: f32 = 10.;
-
-/// Vertical columns are merged into one passage when the text was translated,
-/// matching the exported HTML.
-pub(super) fn merged_vertical(block: &Block) -> Option<String> {
-    let vertical = |line: &Line| {
-        let (w, h) = line.quad.dimensions();
-        h > w * 1.7 && line.text.chars().count() > 1
-    };
-    let merged = block.kind == "vertical_text"
-        || (block.kind != "chart" && block.lines.len() > 1 && block.lines.iter().all(vertical));
-    if !merged {
-        return None;
-    }
-    let text = block.text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
-}
-
-/// A vertical block has one narrow column per line, so a two-column block fits
-/// only two horizontal characters per line. Widen it to at least a few columns
-/// while staying inside the page.
-pub(super) fn widened(block: &Block, frame: Quad) -> Quad {
-    let [left, top, right, bottom] = block.quad.bounds();
-    let width = right - left;
-    // Column width comes from the line boxes, so a user resized or already
-    // widened box is never widened a second time.
-    let column = block
-        .lines
-        .iter()
-        .map(|line| line.quad.dimensions().0)
-        .fold(0., f32::max);
-    let wanted = (column * MERGED_COLUMNS).max(width);
-    if wanted <= width + 0.5 {
-        return block.quad;
-    }
-    let [frame_left, _, frame_right, _] = frame.bounds();
-    let width = wanted.min(frame_right - frame_left);
-    let center = (left + right) * 0.5;
-    let left = (center - width * 0.5).clamp(frame_left, (frame_right - width).max(frame_left));
-    Quad::rect(left, top, width, bottom - top)
-}
 
 fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
     let (w, h) = line.quad.dimensions();
@@ -375,13 +349,8 @@ impl Workspace {
         let mut handles = Vec::new();
         let number = page.number;
         for (index, block) in page.blocks.iter().enumerate() {
-            let merged = translated.then(|| merged_vertical(block)).flatten();
-            // Merged vertical text is horizontal, so a narrow column block is
-            // widened until several characters fit on one line.
-            let quad = match &merged {
-                Some(_) => widened(block, frame),
-                None => block.quad,
-            };
+            let paragraph = block.paragraph_bounds(translated, frame);
+            let quad = paragraph.unwrap_or(block.quad);
             let [x, y, r, b] = quad.bounds();
             // Over the original raster, mask the region so the recognized text
             // stays readable instead of mixing with the scanned glyphs.
@@ -458,9 +427,11 @@ impl Workspace {
                     .h(px((b - y) * sy))
                     .hover(|d| d.bg(rgba(0x287aff17))),
             );
-            if let Some(text) = merged {
+            let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
+            if paragraph.is_some() {
                 paragraphs.push(Paragraph {
-                    text: text.into(),
+                    bold,
+                    text: block.text.replace("\r\n", "\n").replace('\t', " ").into(),
                     bounds: quad.bounds(),
                 });
             } else if let Some(grid) = &block.table {
@@ -488,7 +459,6 @@ impl Workspace {
                     }
                 }
             } else {
-                let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
                 for line in &block.lines {
                     if !math_line(&mut paper, line, block.is_formula(), sx, sy) {
                         spans_for(line, bold, !translated, &mut spans);

@@ -238,13 +238,22 @@ impl Canvas {
                     line.clear();
                     used = 0.;
                 }
-                line.push_str(token);
-                used += w;
+                if w > width {
+                    for c in token.chars() {
+                        let advance = self.measure(c.encode_utf16(&mut [0; 2]));
+                        if used + advance > width && !line.is_empty() {
+                            lines.push(std::mem::take(&mut line));
+                            used = 0.;
+                        }
+                        line.push(c);
+                        used += advance;
+                    }
+                } else {
+                    line.push_str(token);
+                    used += w;
+                }
             }
             lines.push(line.trim_end().to_owned());
-        }
-        while lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
         }
         if lines.is_empty() {
             lines.push(String::new());
@@ -293,13 +302,12 @@ impl Canvas {
         }
     }
 
-    /// Wrapped horizontal paragraph for a merged (translated) vertical block.
+    /// Wrapped horizontal paragraph with one font size for the entire region.
     /// The size is fitted with the preview's 1.3 line spacing and rows are drawn
     /// one by one, so the saved text matches what is on screen.
-    fn paragraph(&mut self, text: &str, bounds: [f32; 4]) {
+    fn paragraph(&mut self, text: &str, bounds: [f32; 4], bold: bool) {
         let [x, y, r, b] = bounds;
         let (width, height) = (r - x, b - y);
-        let text = text.trim();
         if width < 1. || height < 1. || text.is_empty() {
             return;
         }
@@ -321,7 +329,7 @@ impl Canvas {
         let mut chosen = 1.0f32;
         for _ in 0..12 {
             let mid = (low + high) * 0.5;
-            self.select(mid, false);
+            self.select(mid, bold);
             let count = self.wrap(&paragraphs, width).len() as f32;
             if count * LINE_HEIGHT * mid <= height + 0.5 {
                 chosen = mid;
@@ -330,7 +338,7 @@ impl Canvas {
                 high = mid;
             }
         }
-        let cell = self.select(chosen, false);
+        let cell = self.select(chosen, bold);
         let spacing = chosen * LINE_HEIGHT;
         let lines = self.wrap(&paragraphs, width);
         for (index, line) in lines.iter().enumerate() {
@@ -445,13 +453,9 @@ fn render(
         if !block.quad.valid() {
             continue;
         }
-        let merged = translated
-            .then(|| super::positioned::merged_vertical(block))
-            .flatten();
-        let quad = match &merged {
-            Some(_) => super::positioned::widened(block, frame),
-            None => block.quad,
-        };
+        let paragraph = block.paragraph_bounds(translated, frame);
+        let quad = paragraph.unwrap_or(block.quad);
+        let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
         let [x, y, r, b] = quad.bounds();
         // Over the original raster, mask the region white like the preview.
         if background {
@@ -461,8 +465,8 @@ fn render(
             let [bx, by, br, bb] = bar.quad.bounds();
             canvas.fill(bx, by, br - bx, bb - by, bar.color);
         }
-        if let Some(text) = merged {
-            canvas.paragraph(&text, [x, y, r, b]);
+        if paragraph.is_some() {
+            canvas.paragraph(&block.text, [x, y, r, b], bold);
             continue;
         }
         if let Some(grid) = &block.table {
@@ -489,7 +493,6 @@ fn render(
                 }
             }
         } else {
-            let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
             for line in &block.lines {
                 draw_line(&mut canvas, line, bold, !translated);
             }

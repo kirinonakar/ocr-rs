@@ -76,6 +76,38 @@ fn render(cx: &mut HeadlessAppContext, handle: WindowHandle<Workspace>, name: &s
 }
 
 #[test]
+fn preview_wraps_with_one_font_size_and_keeps_manual_breaks() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let root = tempfile::tempdir()?;
+    let assets = Assets::new(Some(root.path().to_owned()))?;
+    let handle = cx.open_window(size(px(980.), px(660.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![], w, cx))
+    })?;
+    handle.update(&mut cx, |s, w, _| {
+        let text = "제목\n\n길이가 다른 번역문을 입력하고 박스 너비에 따라 자동으로 줄을 바꿉니다.\nABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut previous = usize::MAX;
+        for width in [110., 560.] {
+            let (spacing, lines) = super::positioned::fit_paragraph(
+                text.into(), s.output_font(), width, 180., w,
+            );
+            assert_eq!(lines.len(), 4);
+            assert!(lines[1].text.is_empty());
+            assert!(lines.iter().all(|line| line.font_size() == lines[0].font_size()));
+            let rows = lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum::<usize>();
+            assert!(rows < previous);
+            assert!(spacing * rows <= px(180.));
+            if width == 110. {
+                assert!(!lines[2].wrap_boundaries().is_empty());
+                assert!(!lines[3].wrap_boundaries().is_empty());
+            }
+            previous = rows;
+        }
+    })?;
+    Ok(())
+}
+
+#[test]
 fn start_and_settings() -> Result<()> {
     let _serial = RENDER.lock().unwrap();
     let mut cx = context();
@@ -447,6 +479,47 @@ fn await_work(cx: &mut HeadlessAppContext, handle: WindowHandle<Workspace>) -> R
         assert!(start.elapsed() < Duration::from_secs(210));
         std::thread::sleep(Duration::from_millis(20));
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local OCR, translation models and tests/fixtures.ps1 tmp/fixtures"]
+fn translated_selection_reflows_after_retry_and_edit() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let config = tempfile::tempdir()?;
+    let assets = Assets::new(None)?;
+    let handle = cx.open_window(size(px(1170.), px(720.)), |w, cx| {
+        let inputs = vec![PathBuf::from("tmp/fixtures/한글 日本語.png")];
+        cx.new(|cx| Workspace::with_config(assets, config.path().to_owned(), inputs, w, cx))
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::ToggleTranslation, w, cx);
+        s.act(Action::Run, w, cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(!s.error, "{}", s.message);
+        assert!(s.entries[0].doc.as_ref().unwrap().translated.is_some());
+        let p = s.page().unwrap();
+        s.interaction.selection = Some(ocr_rs::Quad::rect(0., 0., p.width as f32, p.height as f32));
+        s.act(Action::Retry(Mode::Text), w, cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, _, _| {
+        assert!(!s.error, "{}", s.message);
+        assert!(s.entries[0].undo.is_some());
+        let p = s.page().unwrap();
+        assert_eq!(p.blocks.len(), 1);
+        let block = &p.blocks[0];
+        assert_eq!(block.paragraph_bounds(true, block.quad), Some(block.quad));
+    })?;
+    render(&mut cx, handle, "translated-retry")?;
+    handle.update(&mut cx, |s, _, _| {
+        s.edit_block(0, "제목\n영역의 너비에 맞게 긴 문장을 줄바꿈하고 같은 영역의 글자 크기를 일정하게 유지합니다.\n마지막 줄".into());
+    })?;
+    render(&mut cx, handle, "translated-edited")?;
     Ok(())
 }
 
