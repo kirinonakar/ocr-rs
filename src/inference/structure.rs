@@ -217,18 +217,15 @@ pub(super) fn collapsed_rows(labels: &[Line], table: &crate::Table, text: &str) 
     })
 }
 
-// A receipt may be encoded as one cell per column, losing entire prices.
-// Recover only when a header and repeated price/quantity/amount rows agree.
-pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
+// For unstructured output only, retain the older recovery of a missing
+// price list. Structured tables use the layout matcher below.
+fn unstructured_list(
+    labels: &[Line],
+    rows: &[Vec<&Line>],
+    bounds: Quad,
+    text: &str,
+) -> Option<Grid> {
     let compact = |s: &str| s.split_whitespace().collect::<String>();
-    // Spotting sees crop padding too. Only skip leading lines whose
-    // centers lie above the table, keeping any actual preamble intact.
-    let top = bounds.bounds()[1];
-    let labels = &labels[labels
-        .iter()
-        .take_while(|l| l.quad.point(0.5, 0.5)[1] < top)
-        .count()..];
-    let rows = spot_rows(labels);
     let (header, rows) = rows.split_first()?;
     // Sorting by baseline must not move a preamble into the item rows.
     if !header.iter().any(|line| std::ptr::eq(*line, &labels[0])) {
@@ -259,15 +256,6 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
             format!("{name}|{first}|{second}|{end}")
         }
     };
-    if let Some(first) = text.lines().next() {
-        let fields = first.split('\t').collect::<Vec<_>>();
-        if let [title, pair, amount] = fields.as_slice()
-            && compact(pair) == compact(&middle)
-            && compact(amount) == compact(end)
-        {
-            return split_receipt_columns(rows, bounds, text, heading(title, &middle, amount));
-        }
-    }
     let mut items = 0;
     let mut missing = false;
     let mut source = heading(name, &middle, end);
@@ -336,72 +324,210 @@ fn verified_amount(price: &str, qty: &str, total: &str) -> bool {
     price > 0 && count > 0 && price.checked_mul(count.into()) == Some(amount)
 }
 
-// A three-column table may attach the quantity to the amount ("4,8000").
-// Keep the table's names and footer, using only numbers seen in both passes.
-fn split_receipt_columns(
-    rows: &[Vec<&Line>],
-    bounds: Quad,
-    text: &str,
-    mut source: String,
-) -> Option<Grid> {
+// Compare only the boundaries. OCR may change punctuation or insert/drop
+// a character after joining two runs. Never derive either value from it.
+fn joined(cell: &str, left: &str, right: &str) -> bool {
+    let key = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let (value, a, b) = (key(cell), key(left), key(right));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix(&a) else {
+        return false;
+    };
+    if rest == b {
+        return true;
+    }
+    let (short, long) = if rest.len() < b.len() {
+        (rest, b.as_str())
+    } else {
+        (b.as_str(), rest)
+    };
+    if short.chars().count() < 2 || long.chars().count() != short.chars().count() + 1 {
+        return false;
+    }
+    let prefix = short
+        .chars()
+        .zip(long.chars())
+        .take_while(|(x, y)| x == y)
+        .count();
+    short.chars().skip(prefix).eq(long.chars().skip(prefix + 1))
+}
+
+fn pair(s: &str) -> Option<(&str, &str)> {
+    let mut words = s.split_whitespace();
+    let parts = (words.next()?, words.next()?);
+    words.next().is_none().then_some(parts)
+}
+
+// The same column must be split on several rows. Match the other cells
+// first, then require a common whitespace gutter in the printed rows.
+pub(super) fn recover_columns(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
+    let top = bounds.bounds()[1];
+    let labels = &labels[labels
+        .iter()
+        .take_while(|l| l.quad.point(0.5, 0.5)[1] < top)
+        .count()..];
+    let rows = spot_rows(labels);
+    if !text.contains('\t') {
+        return unstructured_list(labels, &rows, bounds, text);
+    }
     if text.contains(['<', '|']) {
         return None;
     }
-    let table = text.lines().skip(1);
-    let digits = |s: &str| s.replace([',', ' ', '.'], "");
-    let number = |s: &str| digits(s).parse::<u64>().ok();
-    let mut items = 0;
-    let mut footer = None;
-    let middle = bounds.point(0.5, 0.5)[0];
-    for line in table {
-        let mut fields = line.split('\t');
-        let (label, unit, last) = (fields.next()?, fields.next()?, fields.next()?);
-        if fields.next().is_some() {
-            return None;
-        }
-        if footer.is_some() || money(unit).is_none() || number(last).is_none() {
-            let columns = footer.get_or_insert_with(|| {
-                let mut columns = [Vec::new(), Vec::new()];
-                for spot in rows[items..].iter().flatten() {
-                    if number(&spot.text).is_some() {
-                        let side = usize::from(spot.quad.point(0.5, 0.5)[0] > middle);
-                        columns[side].push(spot.text.as_str());
-                    }
-                }
-                columns
-            });
-            // A spanning total may contain several vertically stacked values.
-            let (left, right) = if last.is_empty() {
-                ("", unit)
-            } else {
-                (unit, last)
-            };
-            let left = separate_totals(left, &mut columns[0]);
-            let right = separate_totals(right, &mut columns[1]);
-            source.push_str(&format!("\n{label}|{left}||{right}"));
-            continue;
-        }
-        let (price, qty, amount) = match rows.get(items)?.as_slice() {
-            [_, p, q, a] => (p.text.as_str(), q.text.as_str(), a.text.as_str()),
-            [_, pq, a] => {
-                let (p, q) = pq.text.split_once(char::is_whitespace)?;
-                (p, q.trim(), a.text.as_str())
-            }
-            _ => return None,
-        };
-        if !verified_amount(price, qty, amount)
-            || money(price) != money(unit)
-            || digits(last) != format!("{qty}{}", digits(amount))
-        {
-            return None;
-        }
-        source.push_str(&format!("\n{label}|{unit}|{qty}|{amount}"));
-        items += 1;
-    }
-    if items < 2 {
+    let cells = text
+        .lines()
+        .map(|s| s.split('\t').collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let width = cells.first()?.len();
+    if width < 2 || cells.iter().any(|r| r.len() != width) {
         return None;
     }
-    grid(&source, bounds, true)
+    let same = |a: &str, b: &str| {
+        a.chars()
+            .filter(|c| !c.is_whitespace())
+            .eq(b.chars().filter(|c| !c.is_whitespace()))
+    };
+    let [a, b, ..] = bounds.0;
+    let project = |[x, y]: [f32; 2]| (x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1]);
+    let mut matches = Vec::new();
+    for (i, (table, row)) in cells.iter().zip(&rows).enumerate() {
+        if row.len() != width + 1 && row.len() != width {
+            continue;
+        }
+        let mut values = row.iter().map(|l| l.text.as_str()).collect::<Vec<_>>();
+        // A single spotted run may straddle the preceding boundary. A
+        // matching first word anchors it to the previous table cell.
+        let mut col = table
+            .iter()
+            .zip(&values)
+            .take_while(|(t, v)| same(t, v))
+            .count();
+        if row.len() == width {
+            if col + 1 >= width {
+                continue;
+            }
+            let Some((head, tail)) = pair(values[col]) else {
+                continue;
+            };
+            if !same(table[col], head) {
+                continue;
+            }
+            values[col] = head;
+            values.insert(col + 1, tail);
+            col += 1;
+        }
+        if col >= width
+            || values[col..=col + 1]
+                .iter()
+                .any(|v| v.contains(['<', '|', '\t', '\n']))
+            || !table[col + 1..]
+                .iter()
+                .zip(&values[col + 2..])
+                .all(|(t, v)| same(t, v))
+            || !joined(table[col], values[col], values[col + 1])
+        {
+            continue;
+        }
+        let right = col + row.len() - width;
+        let l = project(row[right - 1].quad.point(1., 0.5));
+        let r = project(row[right].quad.point(0., 0.5));
+        if l >= r {
+            continue;
+        }
+        matches.push((i, col, l, r, values[col], values[col + 1]));
+    }
+    let &(first, col, mut left, mut right, ..) = matches.first()?;
+    if matches.len() < 2 || first > 1 {
+        return None;
+    }
+    for (offset, &(i, c, l, r, ..)) in matches.iter().enumerate() {
+        if c != col || i != first + offset {
+            return None;
+        }
+        left = left.max(l);
+        right = right.min(r);
+    }
+    if left >= right {
+        return None;
+    }
+    let end = first + matches.len();
+    if rows.get(end).is_some_and(|r| r.len() >= width)
+        && cells
+            .get(end)
+            .is_some_and(|r| r.iter().all(|v| !v.is_empty()))
+    {
+        // Don't silently realign a conflicting body row as a footer.
+        return None;
+    }
+    let mut tail = rows[end..]
+        .iter()
+        .flatten()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>();
+    let mut raw = String::new();
+    for (i, mut row) in cells.into_iter().enumerate() {
+        if i < first {
+            // A heading may group a different pair than the body. Split
+            // only an unambiguous pair, otherwise keep the original span.
+            let candidates = row
+                .iter()
+                .enumerate()
+                .filter_map(|(j, v)| pair(v).map(|p| (j, p)))
+                .collect::<Vec<_>>();
+            if rows[0].len() == width + 1
+                && same(
+                    &row.concat(),
+                    &rows[0].iter().map(|l| l.text.as_str()).collect::<String>(),
+                )
+            {
+                row = rows[0].iter().map(|l| l.text.as_str()).collect();
+            } else if let [(j, (one, two))] = candidates.as_slice()
+                && j.abs_diff(col) <= 1
+                && rows[0].len() == width
+                && same(row[*j], &rows[0][*j].text)
+            {
+                row[*j] = one;
+                row.insert(*j + 1, two);
+            } else {
+                row.insert(col + 1, "");
+            }
+        } else if i < end {
+            let (_, _, _, _, one, two) = matches[i - first];
+            row[col] = one;
+            row.insert(col + 1, two);
+        } else {
+            // A merged trailing cell is stored at the start of its span.
+            // Align it to the far edge only when the printed run is there.
+            if col > 0
+                && row[col].is_empty()
+                && let Some(run) = rows.get(i).and_then(|r| r.last())
+                && project(run.quad.point(0.5, 0.5)) > right
+                && row[col - 1].starts_with(run.text.as_str())
+            {
+                row.swap(col - 1, col);
+            }
+            row.insert(col, "");
+        }
+        for value in row {
+            if value.is_empty() {
+                raw.push_str("<ecel>");
+                continue;
+            }
+            raw.push_str("<fcel>");
+            if i >= end {
+                raw.push_str(&separate_totals(value, &mut tail));
+            } else {
+                raw.push_str(value);
+            }
+        }
+        raw.push_str("<nl>");
+    }
+    grid(&raw, bounds, true)
 }
 
 // Only insert separators when every printed digit and comma agrees.
@@ -641,6 +767,51 @@ mod tests {
     }
 
     #[test]
+    fn split_interior_columns_without_headings_or_numeric_content() {
+        let mut labels = grid(
+            "West|Oak|Blue|Open|North\nEast|Ash|Red|Closed|South",
+            BOUNDS,
+            true,
+        )
+        .unwrap()
+        .lines;
+        let text = "West\tOakBlue\tOpen\tNorth\nEast\tAshRed\tClosed\tSouth";
+        let result = recover_columns(&labels, BOUNDS, text).unwrap();
+        assert_eq!(
+            result.text,
+            "West\tOak\tBlue\tOpen\tNorth\nEast\tAsh\tRed\tClosed\tSouth"
+        );
+        assert!(recover_columns(&labels, BOUNDS, &result.text).is_none());
+        for l in &mut labels[6..=7] {
+            for p in &mut l.quad.0 {
+                p[0] += 10.;
+            }
+        }
+        assert!(recover_columns(&labels, BOUNDS, text).is_none());
+    }
+
+    #[test]
+    fn split_leading_fields_and_keep_right_aligned_summary() {
+        let labels = grid("X|East|A\nY|North|B", BOUNDS, true).unwrap().lines;
+        let result = recover_columns(&labels, BOUNDS, "XEast\tA\nYNorth\tB").unwrap();
+        assert_eq!(result.text, "X\tEast\tA\nY\tNorth\tB");
+        let labels = grid(
+            "Name|From To|End\nX|red|cat|blue\nY|green|dog|white\nTotal|||XYZ",
+            BOUNDS,
+            true,
+        )
+        .unwrap()
+        .lines;
+        let result = recover_columns(
+            &labels,
+            BOUNDS,
+            "Name\tFrom To\tEnd\nX\tred\tcatblue\nY\tgreen\tdogwhite\nSummary\tXYZ\t",
+        )
+        .unwrap();
+        assert!(result.text.ends_with("Summary\t\t\tXYZ"));
+    }
+
+    #[test]
     fn tilted_numeric_columns_use_original_headings() {
         let bounds = Quad([[10., 60.], [210., 10.], [235., 110.], [35., 160.]]);
         let labels = grid(
@@ -651,7 +822,7 @@ mod tests {
         .unwrap()
         .lines;
         let text = "Artikel\tPreis Anzahl\tSumme\nA\t3,50\t2,700\nB\t10,00\t3,3000";
-        let recovered = receipt(&labels, bounds, text).unwrap();
+        let recovered = recover_columns(&labels, bounds, text).unwrap();
         assert_eq!(
             recovered.text,
             "Artikel\tPreis\tAnzahl\tSumme\nA\t3,50\t2\t7,00\nB\t10,00\t3\t30,00"
@@ -661,23 +832,44 @@ mod tests {
     }
 
     #[test]
-    fn split_fused_receipt_quantities_only_when_verified() {
+    fn spotted_amounts_survive_dropped_and_duplicated_digits() {
         let labels = grid(
-            "풀멍|단가 수량|금액\nA|4,500|1|4,500\nB|4,500|1|4,500\nC|2,000 4|8,000",
+            "Item|Price Qty|Total\nA 1|3,750|2|7,500\nB 2|12,300 3||36,900",
+            BOUNDS,
+            true,
+        )
+        .unwrap()
+        .lines;
+        let text = "Item\tPrice Qty\tTotal\nA1\t3,750\t2,750\nB2\t12,300\t3,369,000";
+        let result = recover_columns(&labels, BOUNDS, text).unwrap();
+        assert_eq!(
+            result.text,
+            "Item\tPrice\tQty\tTotal\nA1\t3,750\t2\t7,500\nB2\t12,300\t3\t36,900"
+        );
+        assert!(recover_columns(&labels, BOUNDS, &text.replace("A1", "C1")).is_none());
+        assert!(recover_columns(&labels, BOUNDS, &text.replace("3,750", "3,650")).is_none());
+    }
+
+    #[test]
+    fn split_fused_cells_only_when_runs_agree() {
+        let labels = grid(
+            "풀멍|단가 수량|금액\nA|4,500|1|4,500\nB|4,500|1|4,500\nC|2,000 4||8,000",
             BOUNDS,
             true,
         )
         .unwrap()
         .lines;
         let text = "품명\t단가 수량\t금액\nA\t4,500\t1,4500\nB\t4,500\t1,4500\nC\t2,000\t4,8000";
-        let result = receipt(&labels, BOUNDS, text).unwrap();
+        let result = recover_columns(&labels, BOUNDS, text).unwrap();
         assert_eq!(result.text.matches("4,500\t1\t4,500").count(), 2);
         assert!(result.text.ends_with("C\t2,000\t4\t8,000"));
         assert_eq!(result.table.unwrap().columns.len(), 5);
-        assert!(receipt(&labels, BOUNDS, &text.replace("4,8000", "3,8000")).is_none());
+        assert!(recover_columns(&labels, BOUNDS, &text.replace("4,8000", "3,8000")).is_none());
         let mut wrong = labels;
         wrong.last_mut().unwrap().text = "7,000".into();
-        assert!(receipt(&wrong, BOUNDS, &text.replace("4,8000", "4,7000")).is_none());
+        // A matching printed value is authoritative, even without an arithmetic relationship.
+        let result = recover_columns(&wrong, BOUNDS, &text.replace("4,8000", "4,7000")).unwrap();
+        assert!(result.text.ends_with("C\t2,000\t4\t7,000"));
 
         let mut totals = vec!["17,000", "0", "17,000"];
         assert_eq!(
@@ -699,16 +891,19 @@ mod tests {
         )
         .unwrap()
         .lines;
-        let recovered = receipt(&labels, BOUNDS, "20,000 1,000 20,000 18,000").unwrap();
+        let recovered = recover_columns(&labels, BOUNDS, "20,000 1,000 20,000 18,000").unwrap();
         assert!(recovered.text.contains("B\t18,000\t1\t18,000"));
         assert!(recovered.text.contains("₩38,000"));
-        assert!(receipt(&labels, BOUNDS, &recovered.text).is_none());
+        assert!(recover_columns(&labels, BOUNDS, &recovered.text).is_none());
         let mut padded = estimate_lines("2024-02-01", Quad::rect(10., 3., 100., 8.));
         padded.extend_from_slice(&labels);
-        assert_eq!(receipt(&padded, BOUNDS, "").unwrap().text, recovered.text);
+        assert_eq!(
+            recover_columns(&padded, BOUNDS, "").unwrap().text,
+            recovered.text
+        );
         let mut prefixed = estimate_lines("주문번호 123", BOUNDS);
         prefixed.extend(labels);
-        assert!(receipt(&prefixed, BOUNDS, "").is_none());
+        assert!(recover_columns(&prefixed, BOUNDS, "").is_none());
         let labels = grid(
             "상품명|단가 수량|금액\nA|red,blue|1|red,blue\nB|18,000|1|18,000",
             BOUNDS,
@@ -716,7 +911,7 @@ mod tests {
         )
         .unwrap()
         .lines;
-        assert!(receipt(&labels, BOUNDS, "").is_none());
+        assert!(recover_columns(&labels, BOUNDS, "").is_none());
     }
     #[test]
     fn chart_recovery_requires_consistent_units_and_preserves_existing_series() {

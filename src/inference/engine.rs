@@ -600,7 +600,7 @@ impl Engine {
                 if table {
                     // Padding may include text from neighbouring regions.
                     labels.retain(|l| region.quad.contains(l.quad.point(0.5, 0.5)));
-                    if let Some(grid) = structure::receipt(&labels, region.quad, &text)
+                    if let Some(grid) = structure::recover_columns(&labels, region.quad, &text)
                         .or_else(|| structure::collapsed_rows(&labels, structure.as_ref()?, &text))
                     {
                         super::refine::trace_correction("table_rows", region.quad);

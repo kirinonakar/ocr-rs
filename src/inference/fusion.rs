@@ -1,6 +1,6 @@
 //! Keep the layout model's blocks and reading order. Compare the local read
 //! with independent spotting of the whole page in the same coordinate space.
-use super::refine;
+use super::{refine, structure};
 use crate::{Block, Line, Page, Quad};
 
 pub(super) fn use_page_context(page: &Page) -> bool {
@@ -203,7 +203,24 @@ pub(super) fn combine(page: &mut Page, spots: &[Line], boxes: &[Quad], complete:
             return true;
         }
         if let Some(grid) = &mut block.table {
-            // Never change cell indexing, formulas or spanning metadata.
+            // A tight region crop can miss a boundary that full-page spotting
+            // separates. Preserve row order and the page's measured runs.
+            if block.text.contains('\t')
+                && let Some(mut recovered) =
+                    structure::recover_columns(&nearby, block.quad, &block.text)
+                && let Some(mut table) = recovered.table
+                && table.columns.len() == grid.columns.len() + 1
+                && table.rows.len() == grid.rows.len()
+            {
+                refine::match_table_lines(&mut recovered.lines, &nearby);
+                table.source_lines = nearby;
+                block.text = recovered.text;
+                block.markdown = recovered.markdown;
+                block.lines = recovered.lines;
+                *grid = table;
+                return true;
+            }
+            // Otherwise retain cell indexing, formulas and spanning metadata.
             if block.lines.iter().any(|l| l.estimated)
                 && super::geometry::same_paragraph(&block.text, &nearby)
             {
@@ -288,6 +305,44 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn whole_page_spots_repair_a_fused_table_when_the_crop_missed_columns() {
+        let mut p = page();
+        let b = &mut p.blocks[0];
+        b.kind = "table".into();
+        b.quad = Quad::rect(0., 0., 280., 54.);
+        let local = structure::grid(
+            "Article|Prix Qté|Total\nX|2.50|3,75\nY|6.00|2,12000",
+            b.quad,
+            true,
+        )
+        .unwrap();
+        b.table = local.table;
+        b.text = local.text;
+        b.markdown = local.markdown;
+        b.lines = local.lines;
+        let mut spots = structure::grid(
+            "Article|Prix Qté|Total\nX|2.50 3|7.50\nY|6.00 2|12.00",
+            b.quad,
+            true,
+        )
+        .unwrap()
+        .lines;
+        for l in &mut spots {
+            l.estimated = false;
+        }
+        p.blocks.truncate(1);
+        combine(&mut p, &spots, &[], true);
+        let b = &p.blocks[0];
+        assert_eq!(
+            b.text,
+            "Article\tPrix\tQté\tTotal\nX\t2.50\t3\t7.50\nY\t6.00\t2\t12.00"
+        );
+        assert!(b.markdown.contains("| 3 | 7.50 |"));
+        assert_eq!(b.table.as_ref().unwrap().columns.len(), 5);
+        assert_eq!(b.source_lines().len(), spots.len());
     }
 
     #[test]
