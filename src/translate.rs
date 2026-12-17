@@ -8,12 +8,36 @@ use crate::locale::tr;
 use crate::message;
 use crate::{Assets, Block, Control, Document, Line, Page};
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, ffi::CString, ptr, str::FromStr};
+use std::{borrow::Cow, convert::Infallible, ffi::CString, ptr, str::FromStr, sync::LazyLock};
 
 const CTX: u32 = 8192;
 const BATCH: u32 = 512;
 const CHUNK: usize = 1200;
+
+/// Readings belong to the source language. Keep the base and any unrelated
+/// markup (notably superscripts, subscripts and math) intact.
+fn without_ruby(text: &str) -> Cow<'_, str> {
+    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
+        let tag = |name: &str| format!(r"(?:\\?<|&lt;){name}\s*(?:\\?>|&gt;)");
+        // OCR can omit </rt>. Stop at </ruby> without swallowing the next base.
+        Regex::new(&format!(
+            "(?i){}[^<&]*?{}|{}",
+            tag("(?:rt|rp|rtc)"),
+            tag("/(?:rt|rp|rtc|ruby)"),
+            tag("/?(?:ruby|rb|rt|rp|rtc)")
+        ))
+        .unwrap()
+    });
+    RUBY.replace_all(text, "")
+}
+
+fn clean_ruby(text: &mut String) {
+    if let Cow::Owned(clean) = without_ruby(text) {
+        *text = clean;
+    }
+}
 
 /// Default target language when translation is requested without a language.
 pub const DEFAULT_TARGET: &str = "Korean";
@@ -351,11 +375,12 @@ impl Translator {
 
     /// Translate text of any length by splitting it into context-sized pieces.
     pub fn text(&mut self, text: &str, target: &Target, control: &Control) -> Result<String> {
+        let text = without_ruby(text);
         if text.trim().is_empty() {
             return Ok(String::new());
         }
         let mut out = Vec::new();
-        for piece in chunks(text) {
+        for piece in chunks(&text) {
             control.check()?;
             let budget = (piece.chars().count() * 3).clamp(128, 2048);
             let prompt = format!(
@@ -366,7 +391,9 @@ impl Translator {
                 out.push(translated);
             }
         }
-        Ok(out.join("\n"))
+        let mut result = out.join("\n");
+        clean_ruby(&mut result);
+        Ok(result)
     }
 
     /// Replace the recognized text with its translation. Geometry stays intact
@@ -409,6 +436,7 @@ impl Translator {
             if let Some(original) = original
                 && unchanged(block, &original.blocks)
             {
+                clean_block_ruby(block);
                 continue;
             }
             control.status(message!(
@@ -434,6 +462,16 @@ fn unchanged(block: &Block, original: &[Block]) -> bool {
     })
 }
 
+// Clean the translated copy even for skipped labels and empty model responses.
+// Line weights for reflow should reflect only the visible base characters.
+fn clean_block_ruby(block: &mut Block) {
+    clean_ruby(&mut block.text);
+    clean_ruby(&mut block.markdown);
+    for line in &mut block.lines {
+        clean_ruby(&mut line.text);
+    }
+}
+
 fn translate_block(
     translator: &mut Translator,
     block: &mut Block,
@@ -443,6 +481,7 @@ fn translate_block(
     if block.is_formula() {
         return Ok(());
     }
+    clean_block_ruby(block);
     if block.table.is_some() {
         return translate_cells(translator, block, target, control);
     }
@@ -858,6 +897,58 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_removes_readings_without_losing_base_or_scripts() {
+        assert_eq!(
+            without_ruby("<ruby>道<rt>みち</ruby>へ<ruby>行<rt>い</rt></ruby>く"),
+            "道へ行く"
+        );
+        let input = r"\<ruby>애지중지\<rt>たし\</rt>\</ruby>한 곳에 \<ruby>도\<rt>へん\</rt>\</ruby>과 돌로 된 별장이 있을 텐데…";
+        assert_eq!(
+            without_ruby(input),
+            "애지중지한 곳에 도과 돌로 된 별장이 있을 텐데…"
+        );
+        assert_eq!(
+            without_ruby(
+                "ちょっと<ruby>寄<rt>よ</rt></ruby>り<ruby>道<rt>みち</rt></ruby>してるだけ"
+            ),
+            "ちょっと寄り道してるだけ"
+        );
+        assert_eq!(
+            without_ruby("&lt;ruby&gt;道&lt;rt&gt;みち&lt;/rt&gt;&lt;/ruby&gt;"),
+            "道"
+        );
+        assert_eq!(
+            without_ruby(
+                "<RUBY><rb>日本</rb><rp>(</rp><rt>にほん</rt><rp>)</rp></RUBY> H<sub>2</sub>O"
+            ),
+            "日本 H<sub>2</sub>O"
+        );
+        assert_eq!(
+            without_ruby("<ruby>東<rt>とう</rt>京<rt>きょう</rt></ruby> x<sup>2</sup>"),
+            "東京 x<sup>2</sup>"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the installed Hy-MT3 model and runtime"]
+    fn installed_translation_uses_only_ruby_base() -> Result<()> {
+        let control = Control::default();
+        let mut session = Session::new(&Assets::new(None)?, Device::Auto);
+        let translator = session.get(&control)?;
+        let target = Target::default();
+        let annotated = translator.text(
+            r"ちょっと\<ruby>寄\<rt>よ\</rt>\</ruby>り<ruby>道<rt>みち</rt></ruby>してるだけ。",
+            &target,
+            &control,
+        )?;
+        let plain = translator.text("ちょっと寄り道してるだけ。", &target, &control)?;
+        assert!(!annotated.is_empty() && !annotated.contains('<'));
+        assert_eq!(annotated, plain);
+        eprintln!("{annotated}");
+        Ok(())
+    }
 
     #[test]
     fn long_text_is_split_within_the_chunk_budget() {

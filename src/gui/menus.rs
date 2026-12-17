@@ -65,8 +65,7 @@ fn group(pal: Palette, name: &str) -> Div {
 }
 
 /// Label of the options item: the action, then the currently selected language.
-fn translation_label(current: Option<&str>) -> String {
-    let current = current.unwrap_or_else(|| tr("번역 안 함", "No translation"));
+fn translation_label(current: &str) -> String {
     format!("{} · {current}", tr("번역 언어 선택", "Translation language"))
 }
 
@@ -297,9 +296,9 @@ impl Workspace {
                 .child(item(
                     pal,
                     Action::Toggle(Menu::Translate),
-                    &translation_label(self.settings.translate.as_ref().map(|t| t.as_str())),
+                    &translation_label(self.options.translation_language.as_str()),
                     Icon::Language,
-                    self.settings.translate.is_some(),
+                    false,
                     cx,
                 ))
                 .child(group(pal, tr("MCP 기본 설정", "MCP configuration")))
@@ -758,8 +757,8 @@ impl Workspace {
                 .child(
                     label(
                         tr(
-                            "인식한 텍스트를 선택한 언어로 번역합니다. 첫 번역 요청 시 Hy-MT3 모델을 불러옵니다.",
-                            "Recognized text is translated into the selected language. Hy-MT3 loads on the first translation request.",
+                            "상단 도구 모음에서 번역을 켜면 인식한 텍스트를 선택한 언어로 번역합니다.",
+                            "Turn on Translate in the toolbar to translate recognized text into the selected language.",
                         ),
                         12.,
                         pal.muted,
@@ -767,29 +766,18 @@ impl Workspace {
                     .line_height(px(19.))
                     .mb(px(4.)),
                 )
-                .child(item(
-                    pal,
-                    Action::Translate(None),
-                    tr("번역 안 함", "No translation"),
-                    Icon::Close,
-                    self.settings.translate.is_none(),
-                    cx,
-                ))
                 .child(
                     col()
                         .id("translation-languages")
-                        .max_h(px(h - 300.))
+                        .max_h(px(h - 240.))
                         .overflow_y_scroll()
                         .children(LANGUAGES.iter().enumerate().map(|(i, name)| {
                             item(
                                 pal,
-                                Action::Translate(Some(i)),
+                                Action::TranslationLanguage(i),
                                 name,
                                 Icon::Language,
-                                self.settings
-                                    .translate
-                                    .as_ref()
-                                    .is_some_and(|t| t.as_str() == *name),
+                                self.options.translation_language.as_str() == *name,
                                 cx,
                             )
                         })),

@@ -104,7 +104,8 @@ pub enum Action {
     Recent(usize),
     ClearRecent,
     SkipPdfText,
-    Translate(Option<usize>),
+    TranslationLanguage(usize),
+    ToggleTranslation,
     HtmlBackground,
     View(Tab),
     SelectBlock(usize, bool),
@@ -303,7 +304,7 @@ impl Workspace {
             verifying: None,
             settings: Settings {
                 skip_pdf_text: options.skip_pdf_text,
-                translate: options.translate.clone(),
+                translate: options.translation_target(),
                 ..Settings::default()
             },
             options,
@@ -941,14 +942,18 @@ impl Workspace {
                 }
                 self.menu = Some(Menu::Interface);
             }
-            Translate(index) if !busy => {
-                self.settings.translate =
-                    index.map(|i| ocr_rs::translate::Target::new(LANGUAGES[i]));
-                self.options.translate = self.settings.translate.clone();
+            TranslationLanguage(_) | ToggleTranslation if !busy => {
+                if let TranslationLanguage(index) = action {
+                    self.options.translation_language =
+                        ocr_rs::translate::Target::new(LANGUAGES[index]);
+                    self.menu = Some(Menu::Interface);
+                } else {
+                    self.options.translation_enabled = !self.options.translation_enabled;
+                }
+                self.settings.translate = self.options.translation_target();
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }
-                self.menu = Some(Menu::Interface);
             }
             Recent(i) if !busy => {
                 if let Some(p) = self.options.recent.get(i).cloned() {

@@ -97,6 +97,36 @@ pub fn save(
     Ok(target)
 }
 
+/// Use a lossless palette for text pages. A one-byte lookup by red
+/// component is enough for antialiased ink on paper. Fall back to RGB
+/// immediately if another colour shares the same slot.
+pub fn indexed_preview(image: &image::RgbImage) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut palette = Vec::with_capacity(768);
+    let mut lookup = [None; 256];
+    let mut indices = vec![0; image.as_raw().len() / 3];
+    palette.extend_from_slice(&[255; 3]);
+    lookup[255] = Some((255, 255, 0));
+    // Skip whole runs of blank paper, including the margins.
+    for (src, dst) in image.as_raw().chunks(48).zip(indices.chunks_mut(16)) {
+        if src == [255; 48] {
+            continue;
+        }
+        for (&[r, g, b], index) in src.as_chunks::<3>().0.iter().zip(dst) {
+            *index = match lookup[r as usize] {
+                Some((green, blue, index)) if green == g && blue == b => index,
+                Some(_) => return None,
+                None => {
+                    let index = (palette.len() / 3) as u8;
+                    palette.extend_from_slice(&[r, g, b]);
+                    lookup[r as usize] = Some((g, b, index));
+                    index
+                }
+            };
+        }
+    }
+    Some((palette, indices))
+}
+
 /// Save pages rendered like the positioned HTML preview as one PDF. Each page
 /// image is the rendered preview, so the original page under white boxes stays
 /// visible, while a text layer keeps the recognized text. The caller renders

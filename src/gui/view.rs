@@ -33,9 +33,10 @@ pub fn device_name(device: Device) -> &'static str {
 }
 
 impl Workspace {
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.ui.theme.palette();
         let idle = self.busy.is_none();
+        let compact = width < 1140.;
         let pending = self.pending();
         let run_label = if self.entries.len() > 1 {
             if pending == 0 {
@@ -57,22 +58,24 @@ impl Workspace {
             .id("toolbar")
             .flex_none()
             .h(px(TOOLBAR))
-            .px(px(20.))
-            .gap(px(10.))
+            .px(px(if compact { 10. } else { 20. }))
+            .gap(px(if compact { 5. } else { 10. }))
             .border_b_1()
             .border_color(rgb(pal.divider))
             .child(
                 press("about", Action::Toggle(Menu::About), true, cx)
                     .gap(px(9.))
-                    .pr(px(12.))
+                    .pr(px(if compact { 0. } else { 12. }))
                     .rounded(px(7.))
                     .hover(move |d| d.bg(rgb(pal.pale)))
                     .child(img(self.logo.clone()).size(px(33.)))
-                    .child(
-                        label("ocr-rs", 21., pal.ink)
-                            .font_family("Segoe UI")
-                            .font_weight(FontWeight::BOLD),
-                    ),
+                    .when(!compact, |d| {
+                        d.child(
+                            label("ocr-rs", 21., pal.ink)
+                                .font_family("Segoe UI")
+                                .font_weight(FontWeight::BOLD),
+                        )
+                    }),
             )
             .child(separator(pal))
             .child(div().w(px(2.)))
@@ -116,6 +119,7 @@ impl Workspace {
                     idle,
                     cx,
                 )
+                .px(px(if compact { 6. } else { 12. }))
                 .child(icon(Icon::Down, 14., pal.muted)),
             )
             .child(
@@ -128,7 +132,31 @@ impl Workspace {
                     idle,
                     cx,
                 )
+                .px(px(if compact { 6. } else { 12. }))
                 .child(icon(Icon::Down, 14., pal.muted)),
+            )
+            .child(
+                press("translate", Action::ToggleTranslation, idle, cx)
+                    .h(px(35.))
+                    .px(px(8.))
+                    .gap(px(7.))
+                    .rounded(px(7.))
+                    .hover(move |d| d.bg(rgb(pal.hover)))
+                    .child(label(tr("번역", "Translate"), 13., pal.ink))
+                    .child(
+                        row()
+                            .w(px(30.))
+                            .h(px(18.))
+                            .px(px(3.))
+                            .rounded(px(9.))
+                            .bg(rgb(if self.options.translation_enabled {
+                                pal.accent
+                            } else {
+                                pal.muted
+                            }))
+                            .when(self.options.translation_enabled, |d| d.justify_end())
+                            .child(div().size(px(12.)).rounded(px(6.)).bg(rgb(0xffffff))),
+                    ),
             )
             .child(spacer())
             .child(
@@ -406,7 +434,7 @@ impl Render for Workspace {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.discover(paths.paths().to_vec(), cx)
             }))
-            .child(self.toolbar(cx))
+            .child(self.toolbar(w, cx))
             .when(!self.entries.is_empty(), |d| d.child(self.file_tabs(cx)))
             .child(
                 div()

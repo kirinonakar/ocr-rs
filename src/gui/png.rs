@@ -2,12 +2,12 @@
 //! with GDI into a 32-bit DIB and saved as PNG, so the saved image matches the
 //! preview layout without depending on GPUI's test-only capture API.
 use anyhow::{Context, Result, ensure};
-use image::{Rgb, RgbImage};
+use image::RgbImage;
 use ocr_rs::locale::tr;
 use ocr_rs::message;
 use ocr_rs::{Control, Document, Line, Quad, Source};
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use unicode_width::UnicodeWidthChar;
 use windows_sys::Win32::Foundation::{RECT, SIZE};
@@ -16,12 +16,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_TOP,
     DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, FillRect, GdiFlush,
-    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS,
+    SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 
 const INK: u32 = 0x152339;
 const LINE_HEIGHT: f32 = 1.3;
+
+type WrapToken = (String, Vec<u16>);
 
 fn colorref(rgb: u32) -> u32 {
     ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
@@ -36,9 +38,9 @@ struct Canvas {
     width: i32,
     height: i32,
     face: Vec<u16>,
-    /// Em size in pixels per unit of GDI character height, measured once.
+    /// Full-width character advance per requested em, measured once.
     em_ratio: f32,
-    fonts: HashMap<(i32, bool), HFONT>,
+    fonts: HashMap<(i32, bool), (HFONT, f32)>,
 }
 
 impl Canvas {
@@ -91,9 +93,8 @@ impl Canvas {
             SelectObject(dc, base);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, colorref(INK));
-            // GDI sizes a font by ascent+descent, while the preview sizes it by
-            // em. A full-width glyph advances exactly one em, so measure one once
-            // to convert the requested pixel sizes.
+            // Calibrate the advance separately from the line height. Some
+            // fallback fonts do not advance a full em for this glyph.
             let mut em_ratio = 1.0f32;
             let probe = CreateFontW(
                 -100,
@@ -138,10 +139,14 @@ impl Canvas {
         }
     }
 
-    fn font(&mut self, height: i32, bold: bool) -> HFONT {
-        let key = (height.max(1), bold);
-        if let Some(&font) = self.fonts.get(&key) {
-            return font;
+    // A negative CreateFont height requests the em, not the full line.
+    // Centre ascent + descent just like GPUI's shaped-line baseline.
+    fn select(&mut self, em: f32, bold: bool) -> f32 {
+        let key = (((em / self.em_ratio).round() as i32).max(1), bold);
+        if let Some(&(font, cell)) = self.fonts.get(&key) {
+            // SAFETY: cached fonts live until the DC is released.
+            unsafe { SelectObject(self.dc, font) };
+            return cell;
         }
         // SAFETY: `self.face` is a NUL-terminated UTF-16 family name that lives
         // with the canvas.
@@ -163,18 +168,19 @@ impl Canvas {
                 self.face.as_ptr(),
             )
         };
-        self.fonts.insert(key, font);
-        font
-    }
-
-    /// Select a font whose em size is `em` pixels and return its glyph box
-    /// height, which GDI uses for ascent+descent.
-    fn select(&mut self, em: f32, bold: bool) -> f32 {
-        let height = ((em / self.em_ratio).round() as i32).max(1);
-        let font = self.font(height, bold);
-        // SAFETY: the DC is valid and every cached font is deleted in Drop.
-        unsafe { SelectObject(self.dc, font) };
-        height as f32
+        // SAFETY: the selected font belongs to this canvas and metrics
+        // is writable for the duration of GetTextMetricsW.
+        let cell = unsafe {
+            SelectObject(self.dc, font);
+            let mut metrics: TEXTMETRICW = std::mem::zeroed();
+            if GetTextMetricsW(self.dc, &mut metrics) != 0 {
+                (metrics.tmAscent + metrics.tmDescent) as f32
+            } else {
+                key.0 as f32
+            }
+        };
+        self.fonts.insert(key, (font, cell));
+        cell
     }
 
     fn measure(&self, wide: &[u16]) -> f32 {
@@ -213,17 +219,16 @@ impl Canvas {
 
     /// Greedy word wrap matching the preview: Latin words stay together, CJK
     /// characters can break anywhere, and trailing whitespace is dropped.
-    fn wrap(&self, text: &str, width: f32) -> Vec<String> {
+    fn wrap(&self, paragraphs: &[Vec<WrapToken>], width: f32) -> Vec<String> {
         let mut lines = Vec::new();
-        for paragraph in text.split('\n') {
+        for paragraph in paragraphs {
             let mut line = String::new();
             let mut used = 0.0f32;
-            for token in tokens(paragraph) {
-                let wide: Vec<u16> = token.encode_utf16().collect();
-                let w = self.measure(&wide);
+            for (token, wide) in paragraph {
+                let w = self.measure(wide);
                 if token.chars().all(char::is_whitespace) {
                     if !line.is_empty() {
-                        line.push_str(&token);
+                        line.push_str(token);
                         used += w;
                     }
                     continue;
@@ -233,7 +238,7 @@ impl Canvas {
                     line.clear();
                     used = 0.;
                 }
-                line.push_str(&token);
+                line.push_str(token);
                 used += w;
             }
             lines.push(line.trim_end().to_owned());
@@ -249,7 +254,7 @@ impl Canvas {
 
     /// Draw one measured span like the preview does: the box height is the font
     /// size, scaled to the box width, and vertically centred on the glyph box.
-    fn span(&mut self, text: &str, bounds: [f32; 4], bold: bool, center: bool) {
+    fn span(&mut self, text: &str, bounds: [f32; 4], bold: bool) {
         let [x, y, r, b] = bounds;
         let (width, height) = (r - x, b - y);
         if width < 0.5 || height < 0.5 || text.is_empty() {
@@ -266,16 +271,12 @@ impl Canvas {
         } else {
             natural
         };
-        let offset = if center {
-            ((width - fitted) * 0.5).max(0.)
-        } else {
-            0.
-        };
+        let offset = ((width - fitted) * 0.5).max(0.);
         // Centre the glyph box in the line box, as the preview paints it.
         let top = y + (height - cell) * 0.5;
         let mut rect = RECT {
             left: (x + offset).floor() as i32,
-            top: top.floor() as i32,
+            top: top.round() as i32,
             right: (x + width + 2.).ceil() as i32,
             bottom: (top + cell + 2.).ceil() as i32,
         };
@@ -302,13 +303,26 @@ impl Canvas {
         if width < 1. || height < 1. || text.is_empty() {
             return;
         }
+        // Token boundaries and UTF-16 do not depend on the trial font size.
+        let paragraphs: Vec<Vec<_>> = text
+            .split('\n')
+            .map(|p| {
+                tokens(p)
+                    .into_iter()
+                    .map(|t| {
+                        let wide = t.encode_utf16().collect::<Vec<_>>();
+                        (t, wide)
+                    })
+                    .collect()
+            })
+            .collect();
         let mut low = 1.0f32;
         let mut high = width.min(height).max(1.);
         let mut chosen = 1.0f32;
         for _ in 0..12 {
             let mid = (low + high) * 0.5;
             self.select(mid, false);
-            let count = self.wrap(text, width).len() as f32;
+            let count = self.wrap(&paragraphs, width).len() as f32;
             if count * LINE_HEIGHT * mid <= height + 0.5 {
                 chosen = mid;
                 low = mid;
@@ -318,13 +332,13 @@ impl Canvas {
         }
         let cell = self.select(chosen, false);
         let spacing = chosen * LINE_HEIGHT;
-        let lines = self.wrap(text, width);
+        let lines = self.wrap(&paragraphs, width);
         for (index, line) in lines.iter().enumerate() {
             let wide: Vec<u16> = line.encode_utf16().collect();
             let top = y + index as f32 * spacing + (spacing - cell) * 0.5;
             let mut rect = RECT {
                 left: x.floor() as i32,
-                top: top.floor() as i32,
+                top: top.round() as i32,
                 right: (x + width + 2.).ceil() as i32,
                 bottom: (top + cell + 2.).ceil() as i32,
             };
@@ -351,8 +365,14 @@ impl Canvas {
             &scaled
         };
         // SAFETY: the DIB section exposes a top-down BGRA buffer of this size.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits, (w * h * 4) as usize) };
-        for (chunk, pixel) in bytes.chunks_exact_mut(4).zip(source.pixels()) {
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(self.bits, w as usize * h as usize * 4) };
+        for (chunk, pixel) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_raw().as_chunks::<3>().0)
+        {
             chunk[0] = pixel[2];
             chunk[1] = pixel[1];
             chunk[2] = pixel[0];
@@ -364,10 +384,16 @@ impl Canvas {
         let (w, h) = (self.width, self.height);
         // SAFETY: GDI drawing is flushed and the DIB buffer is read-only here.
         unsafe { GdiFlush() };
-        let bytes = unsafe { std::slice::from_raw_parts(self.bits, (w * h * 4) as usize) };
+        let bytes = unsafe { std::slice::from_raw_parts(self.bits, w as usize * h as usize * 4) };
         let mut out = RgbImage::new(w as u32, h as u32);
-        for (pixel, chunk) in out.pixels_mut().zip(bytes.chunks_exact(4)) {
-            *pixel = Rgb([chunk[2], chunk[1], chunk[0]]);
+        for (pixel, chunk) in out
+            .as_mut()
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(bytes.as_chunks::<4>().0)
+        {
+            *pixel = [chunk[2], chunk[1], chunk[0]];
         }
         out
     }
@@ -378,7 +404,7 @@ impl Drop for Canvas {
         // SAFETY: deselect cached fonts and the bitmap before deleting them.
         unsafe {
             SelectObject(self.dc, self.base);
-            for (_, font) in self.fonts.drain() {
+            for (_, (font, _)) in self.fonts.drain() {
                 DeleteObject(font);
             }
             SelectObject(self.dc, self.old);
@@ -394,7 +420,7 @@ fn render(
     doc: &Document,
     number: usize,
     family: &str,
-    background: bool,
+    source: Option<&Source>,
     control: &Control,
 ) -> Result<RgbImage> {
     let page = doc
@@ -403,13 +429,14 @@ fn render(
         .find(|p| p.number == number)
         .context(tr("페이지 결과가 없습니다", "No page result"))?;
     let mut canvas = Canvas::new(page.width, page.height, family)?;
-    // The DIB starts zeroed (black), so the page paper is filled white first.
-    canvas.fill(0., 0., page.width as f32, page.height as f32, 0xffffff);
-    if background
-        && let Ok(source) = Source::for_document(doc)
+    // Preserve white paper when the original background is unavailable.
+    let background = source.is_some();
+    if let Some(source) = source
         && let Ok(raster) = source.render(number, doc.dpi)
     {
         canvas.blit(&raster);
+    } else {
+        canvas.fill(0., 0., page.width as f32, page.height as f32, 0xffffff);
     }
     let translated = doc.translated.is_some();
     let frame = Quad::rect(0., 0., page.width as f32, page.height as f32);
@@ -472,6 +499,61 @@ fn render(
     Ok(canvas.image())
 }
 
+// The source fingerprint and archive directory are checked once per export.
+fn background_source(
+    doc: &Document,
+    background: bool,
+    control: &Control,
+) -> Result<Option<Source>> {
+    control.check()?;
+    Ok(if background {
+        Source::for_document(doc).ok()
+    } else {
+        None
+    })
+}
+
+fn encode_png(image: &RgbImage, out: impl Write) -> Result<()> {
+    let mut encoder = png::Encoder::new(out, image.width(), image.height());
+    encoder.set_deflate_compression(png::DeflateCompression::Level(1));
+    let indexed;
+    let pixels = if let Some((palette, indices)) = ocr_rs::export::indexed_preview(image) {
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_palette(palette);
+        encoder.set_filter(png::Filter::NoFilter);
+        indexed = indices;
+        &indexed
+    } else {
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_filter(png::Filter::Sub);
+        image.as_raw()
+    };
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(pixels)?;
+    writer.finish()?;
+    Ok(())
+}
+
+fn save_progress(control: &Control, format: &str, current: usize, total: usize, number: usize) {
+    let status = if total == 1 {
+        message!(
+            "{number}쪽 · {format} 저장 중",
+            "Page {number} · Saving {format}"
+        )
+    } else if current == 0 {
+        message!(
+            "0/{total}쪽 · {format} 저장 준비 중",
+            "0/{total} pages · Preparing {format}"
+        )
+    } else {
+        message!(
+            "{current}/{total}쪽 · {format} 저장 중",
+            "Page {current}/{total} · Saving {format}"
+        )
+    };
+    control.status(status);
+}
+
 /// Save one page as PNG, matching the positioned HTML preview layout.
 pub fn write(
     doc: &Document,
@@ -481,10 +563,14 @@ pub fn write(
     background: bool,
     control: &Control,
 ) -> Result<()> {
-    let image = render(doc, number, family, background, control)?;
-    image
-        .save(path)
-        .with_context(|| message!("저장 실패 · {}", "Save failed · {}", path.display()))
+    save_progress(control, "PNG", 1, 1, number);
+    let source = background_source(doc, background, control)?;
+    let image = render(doc, number, family, source.as_ref(), control)?;
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    encode_png(&image, &mut out)
+        .with_context(|| message!("저장 실패 · {}", "Save failed · {}", path.display()))?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Save every recognized page as PNG inside one ZIP archive. The caller chooses
@@ -514,22 +600,25 @@ pub fn write_zip(
     std::fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     {
-        let mut zip = zip::ZipWriter::new(&mut temp);
+        let total = doc.pages.len();
+        if total > 1 {
+            save_progress(control, "PNG ZIP", 0, total, 0);
+        }
+        let source = background_source(doc, background, control)?;
+        let mut zip = zip::ZipWriter::new(BufWriter::new(&mut temp));
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
-        for page in &doc.pages {
+        for (index, page) in doc.pages.iter().enumerate() {
             control.check()?;
-            let image = render(doc, page.number, family, background, control)?;
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(image)
-                .write_to(&mut png, image::ImageFormat::Png)
-                .with_context(|| {
-                    message!("저장 실패 · {}", "Save failed · {}", target.display())
-                })?;
+            save_progress(control, "PNG ZIP", index + 1, total, page.number);
+            let image = render(doc, page.number, family, source.as_ref(), control)?;
             zip.start_file(format!("{:04}.png", page.number), options)?;
-            zip.write_all(png.get_ref())?;
+            encode_png(&image, &mut zip).with_context(|| {
+                message!("저장 실패 · {}", "Save failed · {}", target.display())
+            })?;
         }
-        zip.finish()?;
+        control.check()?;
+        zip.finish()?.flush()?;
     }
     temp.persist(&target)
         .with_context(|| message!("저장 실패 · {}", "Save failed · {}", target.display()))?;
@@ -548,10 +637,20 @@ pub fn write_pdf(
     background: bool,
     control: &Control,
 ) -> Result<()> {
+    let total = numbers.len();
+    if total > 1 {
+        save_progress(control, "PDF", 0, total, 0);
+    }
+    let source = background_source(doc, background, control)?;
+    let mut current = 0;
     ocr_rs::export::save_preview(
         doc,
         numbers,
-        |number| render(doc, number, family, background, control),
+        |number| {
+            current += 1;
+            save_progress(control, "PDF", current, total, number);
+            render(doc, number, family, source.as_ref(), control)
+        },
         path,
         true,
         control,
@@ -580,7 +679,7 @@ fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
                 '」' => '﹂',
                 other => other,
             };
-            canvas.span(&glyph.to_string(), q.bounds(), bold, true);
+            canvas.span(&glyph.to_string(), q.bounds(), bold);
         }
         return;
     }
@@ -602,7 +701,6 @@ fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
                 &piece.text().replace(['\r', '\n', '\t'], " "),
                 [x, y, x + width, end],
                 bold,
-                false,
             );
             x += width;
         }
@@ -612,7 +710,6 @@ fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
         &line.text.replace(['\r', '\n', '\t'], " "),
         line.quad.bounds(),
         bold,
-        false,
     );
 }
 
@@ -650,4 +747,108 @@ fn tokens(text: &str) -> Vec<String> {
         out.push(space);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_progress_counts_exported_pages_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let doc = Document {
+            source: dir.path().join("source.zip"),
+            source_sha256: String::new(),
+            total_pages: 12,
+            dpi: 144,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+            pages: [3, 7, 12]
+                .map(|number| ocr_rs::Page {
+                    number,
+                    width: 100,
+                    height: 100,
+                    blocks: vec![],
+                    warnings: vec![],
+                })
+                .into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = Control::new(move |msg| tx.send(msg).unwrap());
+        let family = "Malgun Gothic";
+        write_zip(&doc, &dir.path().join("pages.zip"), family, false, &control)?;
+        write_pdf(
+            &doc,
+            &[12, 3],
+            &dir.path().join("pages.pdf"),
+            family,
+            false,
+            &control,
+        )?;
+        for (format, total) in [("PNG ZIP", 3), ("PDF", 2)] {
+            for i in 0..=total {
+                let msg = rx.try_recv()?;
+                assert!(
+                    msg.contains(format) && msg.contains(&format!("{i}/{total}")),
+                    "{msg}"
+                );
+            }
+        }
+        write(
+            &doc,
+            7,
+            &dir.path().join("single.png"),
+            family,
+            false,
+            &control,
+        )?;
+        write_pdf(
+            &doc,
+            &[7],
+            &dir.path().join("single.pdf"),
+            family,
+            false,
+            &control,
+        )?;
+        for format in ["PNG", "PDF"] {
+            let msg = rx.try_recv()?;
+            assert!(msg.contains(format) && msg.contains('7'), "{msg}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_font_height_centres_ink_in_the_line() -> Result<()> {
+        let mut canvas = Canvas::new(440, 120, "Malgun Gothic")?;
+        canvas.fill(0., 0., 440., 120., 0xffffff);
+        canvas.span("한글 가나다", [20., 30., 320., 80.], false);
+        let rendered = canvas.image();
+        let mut rows = rendered
+            .rows()
+            .enumerate()
+            .filter(|(_, row)| row.clone().any(|pixel| pixel[1] < 160))
+            .map(|(y, _)| y);
+        let first = rows.next().expect("no glyphs");
+        let last = rows.last().unwrap_or(first);
+        let center = (first + last + 1) as f32 * 0.5;
+        assert!((center - 55.).abs() < 5., "ink center {center}");
+        Ok(())
+    }
+
+    #[test]
+    fn png_has_exact_colours_with_and_without_palette() -> Result<()> {
+        let mut image = RgbImage::from_pixel(103, 35, image::Rgb([255; 3]));
+        image.put_pixel(102, 34, image::Rgb([33, 44, 55]));
+        for indexed in [true, false] {
+            if !indexed {
+                image.put_pixel(0, 0, image::Rgb([33, 55, 66]));
+            }
+            assert_eq!(ocr_rs::export::indexed_preview(&image).is_some(), indexed);
+            let mut bytes = Vec::new();
+            encode_png(&image, &mut bytes)?;
+            assert_eq!(image::load_from_memory(&bytes)?.into_rgb8(), image);
+        }
+        Ok(())
+    }
 }

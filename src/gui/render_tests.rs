@@ -86,7 +86,7 @@ fn start_and_settings() -> Result<()> {
     }
     .save(root.path())?;
     let assets = Assets::new(Some(root.path().to_owned()))?;
-    let handle = cx.open_window(size(px(1050.), px(660.)), |w, cx| {
+    let handle = cx.open_window(size(px(980.), px(660.)), |w, cx| {
         cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![], w, cx))
     })?;
     cx.simulate_window_scale_factor_change(handle.into(), 1.);
@@ -121,6 +121,30 @@ fn start_and_settings() -> Result<()> {
     })?;
     handle.update(&mut cx, |s, w, cx| s.act(Action::Dismiss, w, cx))?;
     render(&mut cx, handle, "empty-dark-en")?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(s.settings.translate.is_none());
+        assert_eq!(s.options.translation_language.as_str(), "Korean");
+        s.act(Action::Toggle(Menu::Translate), w, cx);
+    })?;
+    render(&mut cx, handle, "translation-language")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::TranslationLanguage(1), w, cx);
+        assert!(s.settings.translate.is_none());
+        s.act(Action::Dismiss, w, cx);
+        s.act(Action::ToggleTranslation, w, cx);
+        assert_eq!(s.settings.translate.as_ref().unwrap().as_str(), "English");
+        s.act(Action::TranslationLanguage(2), w, cx);
+        assert_eq!(s.settings.translate.as_ref().unwrap().as_str(), "Japanese");
+        s.act(Action::Dismiss, w, cx);
+    })?;
+    render(&mut cx, handle, "translation-on")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::ToggleTranslation, w, cx);
+        assert!(s.settings.translate.is_none());
+        let saved = ocr_rs::output_options::OutputOptions::read(root.path());
+        assert!(!saved.translation_enabled);
+        assert_eq!(saved.translation_language.as_str(), "Japanese");
+    })?;
     assert_eq!(
         Preferences::load(root.path(), gpui::WindowAppearance::Light),
         Preferences {

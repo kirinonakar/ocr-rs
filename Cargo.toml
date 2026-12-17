@@ -1,6 +1,6 @@
 [package]
 name = "ocr-rs"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 default-run = "ocr-rs"
 description = "Local document OCR with PaddleOCR-VL and PP-DocLayoutV4"
@@ -18,7 +18,7 @@ path = "src/cli/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:rfd", "dep:windows-sys", "dep:raw-window-handle","dep:latex-rust","dep:pulldown-cmark"]
+gui = ["dep:png", "dep:gpui", "dep:gpui_platform", "dep:rfd", "dep:windows-sys", "dep:raw-window-handle","dep:latex-rust","dep:pulldown-cmark"]
 render-tests = ["gui", "gpui/test-support", "gpui_platform/test-support", "dep:gpui_renderer_wgpu"]
 
 [dependencies]
@@ -28,6 +28,7 @@ arboard = { version = "3", default-features = false }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 directories = "6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 gpui = { version = "0.3", optional = true }
 gpui_platform = { version = "0.3", optional = true }
 gpui_renderer_wgpu = { version = "0.3", features = ["test-support"], optional = true }
@@ -36,6 +37,7 @@ image = { version = "0.25", default-features = false, features = ["bmp","gif","j
 imgalifier-avif = "0.1"
 libloading = "0.9"
 latex-rust = {version = "3.0.3", optional = true}
+png = {version = "0.18", optional = true}
 pulldown-cmark = {version = "0.13", default-features = false, optional = true}
 math-core = "0.9"
 lopdf = { version = "0.48", default-features = false }

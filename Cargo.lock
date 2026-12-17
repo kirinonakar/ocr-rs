@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "ocr-rs"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4154,6 +4154,7 @@ dependencies = [
  "ctrlc",
  "directories",
  "embed-resource",
+ "flate2",
  "gpui",
  "gpui_platform",
  "gpui_renderer_wgpu",
@@ -4165,6 +4166,7 @@ dependencies = [
  "lopdf",
  "math-core",
  "ort",
+ "png",
  "pulldown-cmark",
  "raw-window-handle",
  "regex",

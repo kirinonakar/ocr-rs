@@ -4,6 +4,7 @@ use crate::locale::tr;
 use crate::message;
 use crate::{Control, Document, Line, Page, Source, source::pixel_to_pdf};
 use anyhow::{Context, Result, bail, ensure};
+use flate2::{Compression, write::ZlibEncoder};
 use hayro::kurbo::{Affine, Point};
 use image::RgbImage;
 use lopdf::{
@@ -47,7 +48,7 @@ pub(super) fn write(
             )
         );
         let mut update = IncrementalDocument::create_from(bytes.to_vec(), previous);
-        let font = Font::add(doc, &mut update.new_document)?;
+        let font = Font::add(doc.pages.iter(), &mut update.new_document)?;
         for page in &doc.pages {
             control.check()?;
             let id = *pages
@@ -64,12 +65,12 @@ pub(super) fn write(
     } else {
         let mut pdf = Pdf::with_version("1.7");
         let tree = pdf.new_object_id();
-        let font = Font::add(doc, &mut pdf)?;
+        let font = Font::add(doc.pages.iter(), &mut pdf)?;
         let mut kids = Vec::new();
         for page in &doc.pages {
             control.check()?;
             let rgb = source.render(page.number, doc.dpi)?;
-            let id = raster_page(&mut pdf, tree, page, &rgb, doc.dpi, &font)?;
+            let id = raster_page(&mut pdf, tree, page, rgb, doc.dpi, &font, false)?;
             kids.push(Object::Reference(id));
         }
         pdf.objects.insert(
@@ -92,9 +93,10 @@ fn raster_page(
     pdf: &mut Pdf,
     tree: ObjectId,
     page: &Page,
-    raster: &RgbImage,
+    raster: RgbImage,
     dpi: u32,
     font: &Font,
+    preview: bool,
 ) -> Result<ObjectId> {
     let (w, h) = raster.dimensions();
     ensure!(
@@ -107,14 +109,41 @@ fn raster_page(
     let ratio = 72. / dpi as f64;
     let width = w as f64 * ratio;
     let height = h as f64 * ratio;
+    let (color_space, pixels) =
+        if preview && let Some((palette, indices)) = super::indexed_preview(&raster) {
+            let last = palette.len() / 3 - 1;
+            (
+                Object::Array(vec![
+                    "Indexed".into(),
+                    "DeviceRGB".into(),
+                    (last as i64).into(),
+                    Object::String(palette, lopdf::StringFormat::Hexadecimal),
+                ]),
+                indices,
+            )
+        } else {
+            ("DeviceRGB".into(), raster.into_raw())
+        };
     let mut image = Stream::new(
         dictionary! {
             "Type"=>"XObject", "Subtype"=>"Image", "Width"=>w, "Height"=>h,
-            "ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8
+            "ColorSpace"=>color_space,"BitsPerComponent"=>8
         },
-        raster.as_raw().clone(),
+        pixels,
     );
-    image.compress()?;
+    // lopdf's default level 9 is expensive on multi-megapixel pages.
+    // Keep the RGB samples lossless and avoid cloning the full raster.
+    if preview {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&image.content)?;
+        let compressed = encoder.finish()?;
+        if compressed.len() < image.content.len() {
+            image.dict.set("Filter", "FlateDecode");
+            image.set_content(compressed);
+        }
+    } else {
+        image.compress()?;
+    }
     let image_id = pdf.add_object(image);
     let draw = pdf.add_object(Stream::new(
         dictionary! {},
@@ -146,7 +175,11 @@ pub(super) fn preview(
     );
     let mut pdf = Pdf::with_version("1.7");
     let tree = pdf.new_object_id();
-    let font = Font::add(doc, &mut pdf)?;
+    let selected: HashSet<_> = numbers.iter().copied().collect();
+    let font = Font::add(
+        doc.pages.iter().filter(|p| selected.contains(&p.number)),
+        &mut pdf,
+    )?;
     let mut kids = Vec::new();
     for &number in numbers {
         control.check()?;
@@ -156,15 +189,13 @@ pub(super) fn preview(
             .find(|p| p.number == number)
             .context(tr("페이지 결과가 없습니다", "No page result"))?;
         let raster = render(number)?;
-        let id = raster_page(&mut pdf, tree, page, &raster, doc.dpi, &font)?;
+        let id = raster_page(&mut pdf, tree, page, raster, doc.dpi, &font, true)?;
         kids.push(Object::Reference(id));
     }
     let count = kids.len() as i64;
     pdf.objects.insert(
         tree,
-        Object::Dictionary(
-            dictionary! {"Type"=>"Pages","Count"=>count,"Kids"=>kids},
-        ),
+        Object::Dictionary(dictionary! {"Type"=>"Pages","Count"=>count,"Kids"=>kids}),
     );
     let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>tree});
     pdf.trailer.set("Root", catalog);
@@ -309,11 +340,9 @@ struct Font {
 }
 
 impl Font {
-    fn add(doc: &Document, pdf: &mut Pdf) -> Result<Self> {
+    fn add<'a>(pages: impl Iterator<Item = &'a Page>, pdf: &mut Pdf) -> Result<Self> {
         let mut codes = BTreeMap::new();
-        for c in doc
-            .pages
-            .iter()
+        for c in pages
             .flat_map(|p| &p.blocks)
             .flat_map(|b| &b.lines)
             .flat_map(|l| l.text.chars())

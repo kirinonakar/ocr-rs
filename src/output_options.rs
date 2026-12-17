@@ -11,15 +11,27 @@ use std::{
 pub struct OutputOptions {
     pub font: Option<String>,
     pub skip_pdf_text: bool,
-    pub translate: Option<Target>,
+    pub translation_language: Target,
+    pub translation_enabled: bool,
+    #[serde(rename = "translate", skip_serializing)]
+    legacy_translate: Option<Target>,
     pub recent: Vec<PathBuf>,
 }
 impl OutputOptions {
     pub fn read(dir: &Path) -> Self {
-        fs::read(dir.join("output.json"))
+        let mut options: Self = fs::read(dir.join("output.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(language) = options.legacy_translate.take() {
+            options.translation_language = language;
+            options.translation_enabled = true;
+        }
+        options
+    }
+    pub fn translation_target(&self) -> Option<Target> {
+        self.translation_enabled
+            .then(|| self.translation_language.clone())
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;
@@ -54,4 +66,22 @@ fn history_is_bounded_deduplicated_and_saved_with_the_font() {
     assert_eq!(loaded.recent.len(), 12);
     assert_eq!(loaded.recent[0], PathBuf::from("9"));
     assert_eq!(loaded.family(), "Example");
+}
+
+#[test]
+fn legacy_translation_selection_survives_disabling_and_reloading() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("output.json");
+    fs::write(&file, r#"{"translate":null}"#).unwrap();
+    let off = OutputOptions::read(dir.path());
+    assert!(off.translation_target().is_none());
+    assert_eq!(off.translation_language, Target::default());
+    fs::write(&file, r#"{"translate":"French"}"#).unwrap();
+    let mut options = OutputOptions::read(dir.path());
+    assert_eq!(options.translation_target(), Some(Target::new("French")));
+    options.translation_enabled = false;
+    options.save(dir.path()).unwrap();
+    let saved = OutputOptions::read(dir.path());
+    assert!(saved.translation_target().is_none());
+    assert_eq!(saved.translation_language, Target::new("French"));
 }
