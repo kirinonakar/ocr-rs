@@ -448,17 +448,25 @@ fn render(
     }
     let translated = doc.translated.is_some();
     let frame = Quad::rect(0., 0., page.width as f32, page.height as f32);
+    if background {
+        for block in &page.blocks {
+            let [x, y, r, b] = block.quad.bounds();
+            canvas.fill(x, y, r - x, b - y, 0xffffff);
+        }
+    }
     for block in &page.blocks {
         control.check()?;
         if !block.quad.valid() {
             continue;
         }
+        let display = block.positioned();
+        let block = display.as_ref();
         let paragraph = block.paragraph_bounds(translated, frame);
         let quad = paragraph.unwrap_or(block.quad);
         let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
         let [x, y, r, b] = quad.bounds();
         // Over the original raster, mask the region white like the preview.
-        if background {
+        if background && paragraph.is_some() {
             canvas.fill(x, y, r - x, b - y, 0xffffff);
         }
         for bar in &block.bars {

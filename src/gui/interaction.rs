@@ -572,7 +572,7 @@ fn scale_block(block: &mut Block, old: Quad, new: Quad) {
     for bar in &mut block.bars {
         bar.quad = map(bar.quad);
     }
-    for line in &mut block.lines {
+    for line in block.all_lines_mut() {
         line.quad = map(line.quad);
     }
 }

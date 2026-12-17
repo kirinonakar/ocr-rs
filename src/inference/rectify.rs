@@ -120,7 +120,7 @@ impl Rectify {
         let restore = |q: &mut Quad| *q = Quad(q.0.map(|p| self.inverse(p))).clamp(w, h);
         for block in &mut page.blocks {
             restore(&mut block.quad);
-            for line in &mut block.lines {
+            for line in block.all_lines_mut() {
                 restore(&mut line.quad);
             }
             for bar in &mut block.bars {

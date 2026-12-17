@@ -45,6 +45,95 @@ fn rulings(image: &RgbImage, vertical: bool, expected: usize) -> Option<Vec<f32>
     Some(rules)
 }
 
+// A single region may contain both columns and free text. Prefer measured
+// positions when the model collapses multiple cells into individual lines
+// and the raster does not support the predicted grid.
+pub(super) fn mixed_layout(
+    grid: &crate::Table,
+    text: &str,
+    labels: &[crate::Line],
+    image: &RgbImage,
+) -> bool {
+    let columns = grid.columns.len() - 1;
+    let rows = grid.rows.len() - 1;
+    let spanning = grid
+        .cells
+        .iter()
+        .filter(|c| c.colspan == columns && c.line_count > 0)
+        .count();
+    let populated = grid.cells.iter().filter(|c| c.line_count > 0).count();
+    columns >= 2
+        && spanning >= 2
+        && spanning * 4 >= rows
+        && labels.len() >= rows
+        && labels.len() * 3 <= populated * 2
+        && super::geometry::same_paragraph(text, labels)
+        && text.chars().filter(char::is_ascii_digit).eq(labels
+            .iter()
+            .flat_map(|l| l.text.chars())
+            .filter(char::is_ascii_digit))
+        && rulings(image, true, columns + 1).is_none()
+        && rulings(image, false, rows + 1).is_none()
+}
+
+// Associate repeated values in reading order when both passes saw the
+// same number of copies. Otherwise consume the nearest unused match.
+pub(super) fn match_table_lines(lines: &mut [crate::Line], labels: &[crate::Line]) {
+    let ordered = structure::spot_rows(labels)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    // Minor OCR differences need not force an estimated position if the
+    // surrounding cells independently establish a one-to-one alignment.
+    if lines.len() == ordered.len() && lines.len() >= 4 {
+        let matches = lines
+            .iter()
+            .zip(&ordered)
+            .map(|(a, b)| key(&a.text) == key(&b.text))
+            .collect::<Vec<_>>();
+        if matches.iter().filter(|&&same| same).count() * 4 >= lines.len() * 3
+            && matches.windows(2).all(|pair| pair[0] || pair[1])
+        {
+            for (line, spot) in lines.iter_mut().zip(ordered) {
+                line.quad = spot.quad;
+                line.estimated = false;
+            }
+            return;
+        }
+    }
+    let mut spots = HashMap::<String, Vec<&crate::Line>>::new();
+    for label in ordered {
+        spots.entry(key(&label.text)).or_default().push(label);
+    }
+    let mut targets = HashMap::<String, Vec<&mut crate::Line>>::new();
+    for line in lines {
+        targets.entry(key(&line.text)).or_default().push(line);
+    }
+    for (text, cells) in targets {
+        let Some(mut candidates) = spots.remove(&text) else {
+            continue;
+        };
+        if candidates.len() == cells.len() {
+            for (cell, spot) in cells.into_iter().zip(candidates) {
+                cell.quad = spot.quad;
+                cell.estimated = false;
+            }
+            continue;
+        }
+        for cell in cells {
+            let [x, y] = cell.quad.point(0.5, 0.5);
+            let Some((best, _)) = candidates.iter().enumerate().min_by_key(|(_, spot)| {
+                let [u, v] = spot.quad.point(0.5, 0.5);
+                ((x - u).hypot(y - v) * 100.) as u32
+            }) else {
+                break;
+            };
+            cell.quad = candidates.swap_remove(best).quad;
+            cell.estimated = false;
+        }
+    }
+}
+
 pub(super) fn table_geometry(block: &mut Block, image: &RgbImage) {
     let Some(grid) = block.table.as_mut() else {
         return;
@@ -61,15 +150,8 @@ pub(super) fn table_geometry(block: &mut Block, image: &RgbImage) {
             .iter_mut()
             .enumerate()
         {
-            if line.estimated || !q.contains(line.quad.point(0.5, 0.5)) {
-                let line_height = 1. / cell.line_count as f32;
-                line.quad = q.map(Quad::rect(
-                    0.055,
-                    (i as f32 + 0.18) * line_height,
-                    0.89,
-                    0.64 * line_height,
-                ));
-                line.estimated = true;
+            if line.estimated {
+                line.quad = crate::Table::line_bounds(q, i, cell.line_count);
             }
         }
     }
@@ -260,6 +342,15 @@ pub(super) fn uncovered(image: &RgbImage, regions: &[super::layout::Region]) -> 
         {
             return;
         }
+        // A region mask can cut a continuous texture or photograph into
+        // apparently separate rows. If both ends are set by neighbouring
+        // regions, there is no whitespace separating this band from them.
+        let margin = 2 * step;
+        let above = &gaps[(start as usize).saturating_sub(margin)..start as usize];
+        let below = &gaps[end as usize + 1..(end as usize + 1 + margin).min(gaps.len())];
+        if above.contains(&false) && below.contains(&false) {
+            return;
+        }
         // A shadow at a receipt edge may cross the global dark threshold
         // without having enough local contrast to contain printed glyphs.
         if height < 12 && (left == 0 || right + 1 == w) {
@@ -405,6 +496,102 @@ mod tests {
             table: None,
             bars: vec![],
         }
+    }
+
+    #[test]
+    fn gap_masks_do_not_turn_continuous_texture_into_text() {
+        use super::super::{Mode, layout::Region};
+        let mut image = RgbImage::from_pixel(300, 200, image::Rgb([250; 3]));
+        let regions = [40., 85.].map(|top| {
+            let mut r = Region::whole(&image, Mode::Spotting);
+            r.quad = Quad::rect(20., top, 120., 20.);
+            r
+        });
+        // Same horizontal stroke density but only the second band has
+        // blank margins separating it from the surrounding material.
+        for y in (40..105).chain(130..142) {
+            for x in (10..290).step_by(5) {
+                image.put_pixel(x, y, image::Rgb([30; 3]));
+            }
+        }
+        let extra = uncovered(&image, &regions);
+        assert_eq!(extra.len(), 1);
+        assert!(extra[0].contains([50., 135.]));
+    }
+
+    #[test]
+    fn overlay_keeps_printed_runs_when_cells_are_split() {
+        let mut b = block("table", "Price Qty");
+        let grid = structure::grid("Price|Qty", b.quad, true).unwrap();
+        b.table = grid.table;
+        b.table.as_mut().unwrap().source_lines = std::mem::replace(&mut b.lines, grid.lines);
+        assert_eq!(b.source_lines().len(), 1);
+        assert_eq!(b.lines.len(), 2);
+        for line in b.all_lines_mut() {
+            line.quad = Quad::rect(1., 3., 20., 10.);
+        }
+        assert_eq!(b.source_lines()[0].quad, b.lines[0].quad);
+    }
+
+    #[test]
+    fn source_boxes_survive_inferred_columns_and_repeated_values() {
+        let q = Quad::rect(0., 0., 200., 100.);
+        let grid =
+            structure::grid("Unit price|Quantity|Amount|Code\n80|1|80|ABC", q, true).unwrap();
+        let mut b = block("table", &grid.text);
+        b.quad = q;
+        b.table = grid.table;
+        b.lines = grid.lines;
+        let mut labels = b.lines.clone();
+        labels[0].text = "Unitprice".into();
+        labels[7].text = "A8C".into();
+        labels[4].quad = Quad::rect(80., 60., 18., 12.);
+        labels[5].quad = Quad::rect(110., 60., 10., 12.);
+        labels[6].quad = Quad::rect(160., 60., 18., 12.);
+        labels[7].quad = Quad::rect(180., 60., 18., 12.);
+        labels.swap(4, 6);
+        match_table_lines(&mut b.lines, &labels);
+        table_geometry(&mut b, &RgbImage::new(200, 100));
+        assert_eq!(b.lines[4].quad, labels[6].quad);
+        assert_eq!(b.lines[6].quad, labels[4].quad);
+        assert_eq!(b.lines[7].text, "ABC");
+        assert!(b.lines.iter().all(|l| !l.estimated));
+        assert_ne!(b.positioned().lines[4].quad, b.lines[4].quad);
+        assert_eq!(b.lines[4].quad, labels[6].quad);
+    }
+
+    #[test]
+    fn mixed_rows_require_matching_spots_and_no_grid() {
+        let q = Quad::rect(0., 0., 100., 100.);
+        let grid = structure::grid("<fcel>abc<fcel>def<fcel>123<nl><fcel>ghi<fcel>jkl<fcel>456<nl><fcel>note<lcel><lcel><nl><fcel>address<lcel><lcel>",q,true).unwrap();
+        let spots = structure::estimate_lines("abc def 123\nghi jkl 456\nnote\naddress", q);
+        let mut image = RgbImage::from_pixel(100, 100, image::Rgb([255; 3]));
+        let table = grid.table.unwrap();
+        assert!(mixed_layout(&table, &grid.text, &spots, &image));
+        assert!(!mixed_layout(
+            &table,
+            &grid.text.replace("456", "457"),
+            &spots,
+            &image
+        ));
+        for y in [0, 25, 50, 75, 99] {
+            for x in 0..100 {
+                image.put_pixel(x, y, image::Rgb([0; 3]));
+            }
+        }
+        assert!(!mixed_layout(&table, &grid.text, &spots, &image));
+    }
+
+    #[test]
+    fn tilted_display_preserves_line_height_and_source() {
+        let mut b = block("table", "first\nsecond");
+        b.quad = Quad([[0., 25.], [100., 0.], [110., 40.], [10., 65.]]);
+        b.lines = structure::estimate_lines(&b.text, b.quad);
+        let view = b.positioned();
+        assert!(view.paragraph_bounds(false, b.quad).is_none());
+        assert_eq!(view.quad.0[0][1], view.quad.0[1][1]);
+        assert_ne!(b.quad.0[0][1], b.quad.0[1][1]);
+        assert!((view.lines[0].quad.dimensions().1 - b.lines[0].quad.dimensions().1).abs() < 0.01);
     }
 
     #[test]

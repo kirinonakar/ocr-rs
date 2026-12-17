@@ -4,6 +4,7 @@ mod correction;
 mod detector;
 mod engine;
 pub(crate) mod ffi;
+mod fusion;
 mod geometry;
 mod layout;
 mod order;

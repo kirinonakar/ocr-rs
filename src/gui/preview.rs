@@ -241,10 +241,11 @@ impl Workspace {
                 let color = kind_style(Theme::Light.palette(), &block.kind).2;
                 let selected = Some(index) == self.selected_block;
                 let mut outline = |q| shapes.push((q, color, selected));
-                if self.boxes == Boxes::Regions || block.lines.is_empty() || block.is_formula() {
+                let lines = block.source_lines();
+                if self.boxes == Boxes::Regions || lines.is_empty() || block.is_formula() {
                     outline(block.quad);
                 } else {
-                    for line in &block.lines {
+                    for line in lines {
                         if self.boxes == Boxes::Characters {
                             for (_, ch, q) in line.characters() {
                                 if !ch.is_whitespace() && q.valid() {

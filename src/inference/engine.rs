@@ -157,6 +157,46 @@ impl Engine {
         self.detector = detector;
         let boxes = outcome?;
         let mut page = self.finish_page(image, page, &boxes, control)?;
+        if self.mode == Mode::Auto && super::fusion::use_page_context(&page) {
+            control.status(message!(
+                "{number}쪽 · 전체 글줄과 영역 인식 대조 중",
+                "Page {number} · Cross-checking layout against page text"
+            ));
+            let frame = Quad::rect(0., 0., page.width as f32, page.height as f32);
+            match self
+                .recognizer
+                .generate(image, Mode::Spotting, self.max_tokens, control)
+            {
+                Ok(read) => {
+                    let spots = structure::spots(&read.text, frame);
+                    super::fusion::verify_conflicts(&mut page, &spots, |quad| {
+                        let mut region = Region::whole(image, Mode::Text);
+                        region.quad = quad;
+                        let (crop, bounds) = small_crop(image, region);
+                        let (crop, _) = pad_thin(crop, bounds);
+                        let check = self.recognizer.generate(
+                            &crop,
+                            Mode::Text,
+                            self.max_tokens.min(256),
+                            control,
+                        );
+                        control.check()?;
+                        Ok(check
+                            .ok()
+                            .filter(|r| r.warning.is_none() && !r.text.contains('\n'))
+                            .map(|r| r.text))
+                    })?;
+                    super::fusion::combine(&mut page, &spots, &boxes, read.warning.is_none());
+                }
+                Err(e) => {
+                    control.check()?;
+                    page.warnings.push(format!(
+                        "{}: {e}",
+                        tr("글줄 대조 실패", "Page cross-check failed")
+                    ));
+                }
+            }
+        }
         if let Some(plan) = correction {
             plan.restore(&mut page);
         }
@@ -406,8 +446,9 @@ impl Engine {
             if !aligned {
                 super::detector::refine(block, boxes);
             }
-            for line in &mut block.lines {
-                if !aligned && block.kind != "vertical_text" && !line.estimated {
+            let adjust = !aligned && block.kind != "vertical_text";
+            for line in block.all_lines_mut() {
+                if adjust && !line.estimated {
                     super::geometry::align_y(image, line);
                 }
                 line.quad = line.quad.clamp(width as f32, height as f32);
@@ -552,13 +593,17 @@ impl Engine {
                 }
                 // Preserve the semantic recognition in the result. For the
                 // overlay match detected label positions, including chart axes.
-                let labels = structure::spots(
+                let mut labels = structure::spots(
                     &generate(&mut self.recognizer, Mode::Spotting, warnings)?,
                     bounds,
                 );
                 if table {
-                    if let Some(grid) = structure::receipt(&labels, region.quad, &text) {
-                        super::refine::trace_correction("receipt", region.quad);
+                    // Padding may include text from neighbouring regions.
+                    labels.retain(|l| region.quad.contains(l.quad.point(0.5, 0.5)));
+                    if let Some(grid) = structure::receipt(&labels, region.quad, &text)
+                        .or_else(|| structure::collapsed_rows(&labels, structure.as_ref()?, &text))
+                    {
+                        super::refine::trace_correction("table_rows", region.quad);
                         text = grid.text;
                         markdown = grid.markdown;
                         lines = grid.lines;
@@ -586,23 +631,27 @@ impl Engine {
                     lines = labels;
                     text = structure::join_spots(&lines);
                     markdown = text.clone();
-                } else if table && !lines.is_empty() {
-                    let mut available = labels;
-                    for line in &mut lines {
-                        let center = line.quad.point(0.5, 0.5);
-                        if let Some((best, _)) = available
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| l.text == line.text)
-                            .min_by_key(|(_, l)| {
-                                let [x, y] = l.quad.point(0.5, 0.5);
-                                ((center[0] - x).hypot(center[1] - y) * 100.) as u32
-                            })
-                        {
-                            *line = available.swap_remove(best);
-                        }
+                } else if self.mode == Mode::Auto
+                    && let Some(grid) = &structure
+                    && super::refine::mixed_layout(grid, &text, &labels, image)
+                {
+                    // Retain semantic text and Markdown alongside the measured lines.
+                    structure = None;
+                    lines = labels;
+                } else if let Some(grid) = &mut structure {
+                    super::refine::match_table_lines(&mut lines, &labels);
+                    // Splits and merges do not always have a one-to-one mapping.
+                    // Use the independent runs for the original-image overlay
+                    // when they cover the table, keeping logical cells editable.
+                    if lines.iter().any(|l| l.estimated)
+                        && (super::geometry::same_paragraph(&text, &labels)
+                            || (labels.len() >= lines.len()
+                                && lines.iter().filter(|l| !l.estimated).count() * 2
+                                    >= lines.len()))
+                    {
+                        grid.source_lines = labels;
                     }
-                } else {
+                } else if !table || lines.is_empty() {
                     lines = labels;
                 }
             }

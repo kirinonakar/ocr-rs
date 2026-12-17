@@ -82,47 +82,88 @@ pub(super) fn align_y(im: &RgbImage, line: &mut Line) {
     }
     let pad = (0.34 * h) as i32;
     let n = (w as usize).clamp(4, 1500);
-    let mut bands = Vec::<(i32, i32)>::new();
+    // Estimate paper and ink locally. On grey or shadowed paper a fixed
+    // threshold merges adjacent lines and even the whitespace between them.
+    let mut histogram = [0usize; 256];
+    let mut samples = Vec::new();
     for y in -pad..h.ceil() as i32 + pad {
-        let count = (0..n)
-            .filter(|&i| {
-                let [x, v] = q.point((i as f32 + 0.5) / n as f32, (y as f32 + 0.5) / h);
-                x >= 0.
-                    && v >= 0.
-                    && x < im.width() as f32
-                    && v < im.height() as f32
-                    && ink(im, x as u32, v as u32)
+        for i in 0..n {
+            let [x, v] = q.point((i as f32 + 0.5) / n as f32, (y as f32 + 0.5) / h);
+            let level = if x >= 0. && v >= 0. && x < im.width() as f32 && v < im.height() as f32 {
+                let [r, g, b] = im.get_pixel(x as u32, v as u32).0;
+                ((r as u16 + 2 * g as u16 + b as u16) / 4) as u8
+            } else {
+                255
+            };
+            samples.push(level);
+            histogram[level as usize] += 1;
+        }
+    }
+    let percentile = |p: usize| {
+        let mut sum = 0;
+        histogram
+            .iter()
+            .position(|&freq| {
+                sum += freq;
+                sum * 100 > samples.len() * p
             })
-            .count();
-        if count == 0 || count * 100 > n * 90 {
+            .unwrap_or(255)
+    };
+    let (dark, paper) = (percentile(5), percentile(80));
+    if paper < dark + 24 {
+        return;
+    }
+    let threshold = (dark + (paper - dark) * 3 / 5) as u8;
+    let mut bands = Vec::<(i32, i32)>::new();
+    let mut density = Vec::new();
+    for (index, row) in samples.chunks_exact(n).enumerate() {
+        let y = index as i32 - pad;
+        let count = row.iter().filter(|&&p| p < threshold).count();
+        density.push(count);
+        if count == 0 || count * 100 < n * 3 || count * 100 > n * 90 {
             continue;
         }
         if let Some(last) = bands.last_mut()
-            && y - last.1 <= ((h * 0.09) as i32).max(2)
+            && y - last.1 <= (h * 0.065) as i32
         {
             last.1 = y + 1;
         } else {
             bands.push((y, y + 1));
         }
     }
-    if let Some((a, b)) = bands
-        .into_iter()
-        .max_by_key(|&(a, b)| b.min(h as i32) - a.max(0))
-    {
+    let plausible = |&(a, b): &(i32, i32)| {
         let mid = (a + b) as f32 * 0.5;
-        if (mid - h * 0.5).abs() <= h * 0.28
-            && (b - a) as f32 >= 0.55 * h
-            && (b - a) as f32 <= 1.46 * h
-        {
-            line.quad = q
-                .map(Quad::rect(
-                    0.,
-                    (a as f32 - 1.) / h,
-                    1.,
-                    (b - a + 2) as f32 / h,
-                ))
-                .clamp(im.width() as f32, im.height() as f32);
-        }
+        (mid - h * 0.5).abs() <= h * 0.28 && (b - a) as f32 >= 0.55 * h && (b - a) as f32 <= 1.2 * h
+    };
+    let band = bands
+        .into_iter()
+        .filter(plausible)
+        .max_by_key(|&(a, b)| b.min(h as i32) - a.max(0))
+        .or_else(|| {
+            // Adjacent printed rows can touch. Look for sparse scanlines
+            // near BOTH edges; a single valley might be inside a glyph.
+            let center = &density[pad as usize..pad as usize + h as usize];
+            let mean = center.iter().sum::<usize>() / center.len();
+            let edge = |target: usize| {
+                let range = target.saturating_sub(pad as usize)
+                    ..(target + pad as usize + 1).min(density.len());
+                range
+                    .filter(|&i| density[i] * 2 < mean)
+                    .min_by_key(|&i| (density[i], i.abs_diff(target)))
+                    .map(|i| i as i32 - pad)
+            };
+            Some((edge(pad as usize)? + 1, edge(pad as usize + h as usize)?))
+        })
+        .filter(plausible);
+    if let Some((a, b)) = band {
+        line.quad = q
+            .map(Quad::rect(
+                0.,
+                (a as f32 - 1.) / h,
+                1.,
+                (b - a + 2) as f32 / h,
+            ))
+            .clamp(im.width() as f32, im.height() as f32);
     }
 }
 // Remove frame artwork touching the border of padded vertical crops.
@@ -350,6 +391,27 @@ fn split_rows(text: &str, rows: &[(u32, u32, u32, u32)]) -> Option<Vec<Line>> {
 mod tests {
     use super::*;
     use crate::Block;
+
+    #[test]
+    fn dense_shaded_rows_snap_to_sparse_boundaries() {
+        let image = RgbImage::from_fn(100, 60, |x, y| {
+            let edge = y % 16 == 0;
+            image::Rgb(
+                [if x % 4 == 0 && (!edge || x < 30) {
+                    45
+                } else {
+                    147
+                }; 3],
+            )
+        });
+        let mut line = Line {
+            text: "sample".into(),
+            quad: Quad::rect(0., 19., 100., 16.),
+            estimated: false,
+        };
+        align_y(&image, &mut line);
+        assert_eq!(line.quad.bounds(), [0., 16., 100., 33.]);
+    }
 
     fn paragraph(count: u32) -> (RgbImage, Block) {
         let mut image = RgbImage::from_pixel(140, count * 20, image::Rgb([255; 3]));

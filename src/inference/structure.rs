@@ -150,11 +150,76 @@ struct Cell<'a> {
     value: &'a str,
 }
 
+pub(super) fn spot_rows(labels: &[Line]) -> Vec<Vec<&Line>> {
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    // Project onto the normal of the text baseline so a tilted row
+    // remains one row even across a large inter-column gap.
+    let [a, b, ..] = labels[0].quad.0;
+    let angle = (b[1] - a[1]).atan2(b[0] - a[0]);
+    let (sin, cos) = angle.sin_cos();
+    let project = |l: &Line| {
+        let [x, y] = l.quad.point(0.5, 0.5);
+        [x * cos + y * sin, y * cos - x * sin]
+    };
+    let mut rows = Vec::<Vec<&Line>>::new();
+    let mut data = labels.iter().collect::<Vec<_>>();
+    data.sort_by(|a, b| project(a)[1].total_cmp(&project(b)[1]));
+    for l in data {
+        if let Some(row) = rows.last_mut()
+            && project(l)[1] - project(row[0])[1]
+                < 0.5 * row[0].quad.dimensions().1.min(l.quad.dimensions().1)
+        {
+            row.push(l);
+        } else {
+            rows.push(vec![l]);
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| project(a)[0].total_cmp(&project(b)[0]));
+    }
+    rows
+}
+
+// If many physical rows were flattened into a few cells, replacing each
+// cell with a single box is misleading even when its text is correct.
+pub(super) fn collapsed_rows(labels: &[Line], table: &crate::Table, text: &str) -> Option<Grid> {
+    let count = table.cells.iter().filter(|c| c.line_count > 0).count();
+    if table.columns.len() < 3
+        || labels.len() * 2 < count * 3
+        || !super::geometry::same_paragraph(text, labels)
+    {
+        return None;
+    }
+    let rows = spot_rows(labels);
+    if rows.len() * 2 < (table.rows.len() - 1) * 3
+        || rows.iter().filter(|r| r.len() > 1).count() < 2
+    {
+        return None;
+    }
+    let text = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines = rows.into_iter().flatten().cloned().collect();
+    Some(Grid {
+        markdown: text.replace('\n', "  \n"),
+        text,
+        lines,
+        table: None,
+    })
+}
+
 // A receipt may be encoded as one cell per column, losing entire prices.
 // Recover only when a header and repeated price/quantity/amount rows agree.
 pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
-    static PRICE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[0-9]{1,3}(?:,[0-9]{3})+$").unwrap());
     let compact = |s: &str| s.split_whitespace().collect::<String>();
     // Spotting sees crop padding too. Only skip leading lines whose
     // centers lie above the table, keeping any actual preamble intact.
@@ -163,38 +228,53 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
         .iter()
         .take_while(|l| l.quad.point(0.5, 0.5)[1] < top)
         .count()..];
-    let header = labels.get(..3)?;
-    if compact(&header[0].text) != "상품명"
-        || compact(&header[1].text) != "단가수량"
-        || compact(&header[2].text) != "금액"
+    let rows = spot_rows(labels);
+    let (header, rows) = rows.split_first()?;
+    // Sorting by baseline must not move a preamble into the item rows.
+    if !header.iter().any(|line| std::ptr::eq(*line, &labels[0])) {
+        return None;
+    }
+    let (name, middle, end) = match header.as_slice() {
+        [a, b, c] => (a.text.as_str(), b.text.clone(), c.text.as_str()),
+        [a, b, c, d] => (
+            a.text.as_str(),
+            format!("{} {}", b.text, c.text),
+            d.text.as_str(),
+        ),
+        _ => return None,
+    };
+    if [name, &middle, end]
+        .iter()
+        .any(|s| !s.chars().any(char::is_alphabetic) || s.contains(['|', '<', '\n', '\t']))
     {
         return None;
     }
-    let mut rows = Vec::<Vec<&Line>>::new();
-    let mut data = labels[3..].iter().collect::<Vec<_>>();
-    let y = |l: &Line| l.quad.point(0.5, 0.5)[1];
-    data.sort_by(|a, b| y(a).total_cmp(&y(b)));
-    for l in data {
-        if let Some(row) = rows.last_mut()
-            && y(l) - y(row[0]) < 0.5 * row[0].quad.dimensions().1.min(l.quad.dimensions().1)
-        {
-            row.push(l);
+    let heading = |name: &str, middle: &str, end: &str| {
+        let mut parts = middle.split_whitespace();
+        let first = parts.next().unwrap_or_default();
+        let second = parts.next().unwrap_or_default();
+        if parts.next().is_some() {
+            format!("{name}|{middle}||{end}")
         } else {
-            rows.push(vec![l]);
+            format!("{name}|{first}|{second}|{end}")
+        }
+    };
+    if let Some(first) = text.lines().next() {
+        let fields = first.split('\t').collect::<Vec<_>>();
+        if let [title, pair, amount] = fields.as_slice()
+            && compact(pair) == compact(&middle)
+            && compact(amount) == compact(end)
+        {
+            return split_receipt_columns(rows, bounds, text, heading(title, &middle, amount));
         }
     }
     let mut items = 0;
     let mut missing = false;
-    let mut source = String::from("상품명|단가|수량|금액");
-    for mut row in rows {
-        row.sort_by(|a, b| a.quad.bounds()[0].total_cmp(&b.quad.bounds()[0]));
+    let mut source = heading(name, &middle, end);
+    for row in rows {
         let mut cells = [""; 4];
         match row.as_slice() {
-            [a, b, c, d]
-                if PRICE.is_match(&b.text)
-                    && c.text.parse::<u32>().is_ok()
-                    && PRICE.is_match(&d.text) =>
-            {
+            [a, b, c, d] if verified_amount(&b.text, &c.text, &d.text) => {
                 items += 1;
                 missing |= text.matches(&b.text).count() < 2 && b.text == d.text;
                 cells = [&a.text, &b.text, &c.text, &d.text];
@@ -218,7 +298,7 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
         let won;
         if compact(cells[0]) == "합계"
             && let Some(amount) = cells[3].strip_prefix('W')
-            && (PRICE.is_match(amount) || amount.parse::<u64>().is_ok())
+            && money(amount).is_some()
         {
             won = format!("₩{amount}");
             cells[3] = &won;
@@ -229,6 +309,114 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
         return None;
     }
     grid(&source, bounds, true)
+}
+
+// Compare amounts as fixed-point integers. A trailing group of three
+// digits is treated as grouping, one or two digits as the fractional part.
+fn money(s: &str) -> Option<u64> {
+    static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([0-9]+|[0-9]{1,3}(?:[,. ][0-9]{3})+)(?:[.,]([0-9]{1,2}))?$").unwrap()
+    });
+    let groups = AMOUNT.captures(s)?;
+    let whole = groups[1].replace([',', '.', ' '], "").parse::<u64>().ok()?;
+    let fraction = groups.get(2).map_or("", |m| m.as_str());
+    let cents = match fraction.len() {
+        0 => 0,
+        1 => fraction.parse::<u64>().ok()? * 10,
+        _ => fraction.parse::<u64>().ok()?,
+    };
+    whole.checked_mul(100)?.checked_add(cents)
+}
+
+fn verified_amount(price: &str, qty: &str, total: &str) -> bool {
+    let (Some(price), Ok(count), Some(amount)) = (money(price), qty.parse::<u32>(), money(total))
+    else {
+        return false;
+    };
+    price > 0 && count > 0 && price.checked_mul(count.into()) == Some(amount)
+}
+
+// A three-column table may attach the quantity to the amount ("4,8000").
+// Keep the table's names and footer, using only numbers seen in both passes.
+fn split_receipt_columns(
+    rows: &[Vec<&Line>],
+    bounds: Quad,
+    text: &str,
+    mut source: String,
+) -> Option<Grid> {
+    if text.contains(['<', '|']) {
+        return None;
+    }
+    let table = text.lines().skip(1);
+    let digits = |s: &str| s.replace([',', ' ', '.'], "");
+    let number = |s: &str| digits(s).parse::<u64>().ok();
+    let mut items = 0;
+    let mut footer = None;
+    let middle = bounds.point(0.5, 0.5)[0];
+    for line in table {
+        let mut fields = line.split('\t');
+        let (label, unit, last) = (fields.next()?, fields.next()?, fields.next()?);
+        if fields.next().is_some() {
+            return None;
+        }
+        if footer.is_some() || money(unit).is_none() || number(last).is_none() {
+            let columns = footer.get_or_insert_with(|| {
+                let mut columns = [Vec::new(), Vec::new()];
+                for spot in rows[items..].iter().flatten() {
+                    if number(&spot.text).is_some() {
+                        let side = usize::from(spot.quad.point(0.5, 0.5)[0] > middle);
+                        columns[side].push(spot.text.as_str());
+                    }
+                }
+                columns
+            });
+            // A spanning total may contain several vertically stacked values.
+            let (left, right) = if last.is_empty() {
+                ("", unit)
+            } else {
+                (unit, last)
+            };
+            let left = separate_totals(left, &mut columns[0]);
+            let right = separate_totals(right, &mut columns[1]);
+            source.push_str(&format!("\n{label}|{left}||{right}"));
+            continue;
+        }
+        let (price, qty, amount) = match rows.get(items)?.as_slice() {
+            [_, p, q, a] => (p.text.as_str(), q.text.as_str(), a.text.as_str()),
+            [_, pq, a] => {
+                let (p, q) = pq.text.split_once(char::is_whitespace)?;
+                (p, q.trim(), a.text.as_str())
+            }
+            _ => return None,
+        };
+        if !verified_amount(price, qty, amount)
+            || money(price) != money(unit)
+            || digits(last) != format!("{qty}{}", digits(amount))
+        {
+            return None;
+        }
+        source.push_str(&format!("\n{label}|{unit}|{qty}|{amount}"));
+        items += 1;
+    }
+    if items < 2 {
+        return None;
+    }
+    grid(&source, bounds, true)
+}
+
+// Only insert separators when every printed digit and comma agrees.
+fn separate_totals(value: &str, spots: &mut Vec<&str>) -> String {
+    let mut rest = value;
+    for (i, spot) in spots.iter().enumerate() {
+        let Some(next) = rest.strip_prefix(spot) else {
+            break;
+        };
+        if next.is_empty() {
+            return spots.drain(..=i).collect::<Vec<_>>().join(" ");
+        }
+        rest = next;
+    }
+    value.to_owned()
 }
 
 // Retain printed units when chart reconstruction drops them or invents
@@ -419,6 +607,7 @@ pub(super) fn grid(raw: &str, bounds: Quad, table: bool) -> Option<Grid> {
     }
     let divisions = |n: usize| (0..=n).map(|i| i as f32 / n as f32).collect();
     let table = table.then(|| crate::Table {
+        source_lines: Vec::new(),
         columns: divisions(width),
         rows: divisions(height),
         cells,
@@ -435,6 +624,72 @@ pub(super) fn grid(raw: &str, bounds: Quad, table: bool) -> Option<Grid> {
 mod tests {
     use super::*;
     const BOUNDS: Quad = Quad([[10., 10.], [210., 10.], [210., 110.], [10., 110.]]);
+    #[test]
+    fn collapsed_cells_use_physical_lines_in_reading_order() {
+        let labels = grid("Alpha|100\nBeta|200\nGamma|300\nDelta|400", BOUNDS, true)
+            .unwrap()
+            .lines;
+        let combined = grid("Alpha Beta|100 200\nGamma Delta|300 400", BOUNDS, true).unwrap();
+        let table = combined.table.unwrap();
+        let restored = collapsed_rows(&labels, &table, &combined.text).unwrap();
+        assert_eq!(
+            restored.text,
+            "Alpha\t100\nBeta\t200\nGamma\t300\nDelta\t400"
+        );
+        assert_eq!(restored.lines[5].quad, labels[5].quad);
+        assert!(collapsed_rows(&labels, &table, "unrelated table with other values").is_none());
+    }
+
+    #[test]
+    fn tilted_numeric_columns_use_original_headings() {
+        let bounds = Quad([[10., 60.], [210., 10.], [235., 110.], [35., 160.]]);
+        let labels = grid(
+            "Artikel|Preis Anzahl|Summe\nA|3,50|2|7,00\nB|10,00|3|30,00",
+            bounds,
+            true,
+        )
+        .unwrap()
+        .lines;
+        let text = "Artikel\tPreis Anzahl\tSumme\nA\t3,50\t2,700\nB\t10,00\t3,3000";
+        let recovered = receipt(&labels, bounds, text).unwrap();
+        assert_eq!(
+            recovered.text,
+            "Artikel\tPreis\tAnzahl\tSumme\nA\t3,50\t2\t7,00\nB\t10,00\t3\t30,00"
+        );
+        assert!(!verified_amount("1.00", "2", "200"));
+        assert!(verified_amount("1,200.50", "2", "2,401.00"));
+    }
+
+    #[test]
+    fn split_fused_receipt_quantities_only_when_verified() {
+        let labels = grid(
+            "풀멍|단가 수량|금액\nA|4,500|1|4,500\nB|4,500|1|4,500\nC|2,000 4|8,000",
+            BOUNDS,
+            true,
+        )
+        .unwrap()
+        .lines;
+        let text = "품명\t단가 수량\t금액\nA\t4,500\t1,4500\nB\t4,500\t1,4500\nC\t2,000\t4,8000";
+        let result = receipt(&labels, BOUNDS, text).unwrap();
+        assert_eq!(result.text.matches("4,500\t1\t4,500").count(), 2);
+        assert!(result.text.ends_with("C\t2,000\t4\t8,000"));
+        assert_eq!(result.table.unwrap().columns.len(), 5);
+        assert!(receipt(&labels, BOUNDS, &text.replace("4,8000", "3,8000")).is_none());
+        let mut wrong = labels;
+        wrong.last_mut().unwrap().text = "7,000".into();
+        assert!(receipt(&wrong, BOUNDS, &text.replace("4,8000", "4,7000")).is_none());
+
+        let mut totals = vec!["17,000", "0", "17,000"];
+        assert_eq!(
+            separate_totals("17,000017,001", &mut totals),
+            "17,000017,001"
+        );
+        assert_eq!(
+            separate_totals("17,000017,000", &mut totals),
+            "17,000 0 17,000"
+        );
+    }
+
     #[test]
     fn recover_prices_from_spotted_rows() {
         let labels = grid(

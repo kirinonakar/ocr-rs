@@ -76,6 +76,8 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
             if !block.quad.valid() {
                 continue;
             }
+            let display = block.positioned();
+            let block = display.as_ref();
             let paragraph = block.paragraph_bounds(translated, frame);
             let quad = paragraph.unwrap_or(block.quad);
             let pos = placement(quad, frame);

@@ -104,7 +104,7 @@ impl Engine {
             for bar in &mut b.bars {
                 bar.quad = map(bar.quad);
             }
-            for line in &mut b.lines {
+            for line in b.all_lines_mut() {
                 line.quad = map(line.quad);
             }
         }

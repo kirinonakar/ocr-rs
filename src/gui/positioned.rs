@@ -349,12 +349,18 @@ impl Workspace {
         let mut handles = Vec::new();
         let number = page.number;
         for (index, block) in page.blocks.iter().enumerate() {
+            let original = block.quad;
+            let display = block.positioned();
+            let block = display.as_ref();
             let paragraph = block.paragraph_bounds(translated, frame);
             let quad = paragraph.unwrap_or(block.quad);
             let [x, y, r, b] = quad.bounds();
             // Over the original raster, mask the region so the recognized text
             // stays readable instead of mixing with the scanned glyphs.
             if background {
+                if original != quad {
+                    paper = paper.child(rect(original, sx, sy).bg(rgb(0xffffff)));
+                }
                 paper = paper.child(rect(quad, sx, sy).bg(rgb(0xffffff)));
             }
             for bar in &block.bars {

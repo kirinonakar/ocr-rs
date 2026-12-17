@@ -117,9 +117,17 @@ pub struct Table {
     pub columns: Vec<f32>,
     pub rows: Vec<f32>,
     pub cells: Vec<Cell>,
+    /// Original print runs when their boundaries differ from logical cells.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_lines: Vec<Line>,
 }
 
 impl Table {
+    pub(crate) fn line_bounds(cell: Quad, i: usize, count: usize) -> Quad {
+        let h = 1. / count as f32;
+        cell.map(Quad::rect(0.055, (i as f32 + 0.18) * h, 0.89, 0.64 * h))
+    }
+
     pub fn bounds(&self, c: &Cell) -> Quad {
         let l = self.columns[c.column];
         let t = self.rows[c.row];
@@ -177,11 +185,75 @@ fn widened(block: &Block, frame: Quad) -> Quad {
 }
 
 impl Block {
+    pub fn source_lines(&self) -> &[Line] {
+        self.table
+            .as_ref()
+            .filter(|t| !t.source_lines.is_empty())
+            .map_or(&self.lines, |t| &t.source_lines)
+    }
+
+    /// Coordinate transforms must cover both the semantic and source runs.
+    pub fn all_lines_mut(&mut self) -> impl Iterator<Item = &mut Line> {
+        self.lines
+            .iter_mut()
+            .chain(self.table.iter_mut().flat_map(|t| &mut t.source_lines))
+    }
+
+    /// Avoid treating the bounding height of a sloping line as font height.
+    /// Keep source coordinates intact for selection and searchable PDFs.
+    pub fn positioned(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        let [a, b, c, d] = self.quad.0;
+        let angle = (b[1] - a[1] + c[1] - d[1]).atan2(b[0] - a[0] + c[0] - d[0]);
+        let mut display = Cow::Borrowed(self);
+        // Only the result renderer fits outlying measurements into the
+        // inferred grid. Never move the original OCR boxes to fit a cell.
+        if let Some(grid) = &self.table {
+            for cell in &grid.cells {
+                let q = self.quad.map(grid.bounds(cell));
+                for i in 0..cell.line_count {
+                    let idx = cell.first_line + i;
+                    if let Some(line) = self.lines.get(idx)
+                        && !q.contains(line.quad.point(0.5, 0.5))
+                    {
+                        display.to_mut().lines[idx].quad =
+                            Table::line_bounds(q, i, cell.line_count);
+                    }
+                }
+            }
+        }
+        if !(3.0..=45.0).contains(&angle.to_degrees().abs()) || self.lines.is_empty() {
+            return display;
+        }
+        let [cx, cy] = self.quad.point(0.5, 0.5);
+        let (sin, cos) = angle.sin_cos();
+        let upright = |q: Quad| {
+            let [x, y] = q.point(0.5, 0.5);
+            let (w, h) = q.dimensions();
+            Quad::rect(
+                cx + (x - cx) * cos + (y - cy) * sin - w * 0.5,
+                cy + (y - cy) * cos - (x - cx) * sin - h * 0.5,
+                w,
+                h,
+            )
+        };
+        let block = display.to_mut();
+        block.quad = upright(self.quad);
+        for line in &mut block.lines {
+            line.quad = upright(line.quad);
+        }
+        for bar in &mut block.bars {
+            bar.quad = upright(bar.quad);
+        }
+        display
+    }
+
     /// A translation is one passage even when OCR split it across several
     /// line boxes. Use the actual text (including user-entered newlines)
     /// instead of the approximate splits retained for source coordinates.
     pub fn paragraph_bounds(&self, translated: bool, frame: Quad) -> Option<Quad> {
         if self.table.is_some()
+            || (!translated && self.kind == "table")
             || self.is_formula()
             || matches!(
                 self.kind.as_str(),
@@ -511,6 +583,7 @@ mod tests {
                         columns: vec![0., 0.5, 1.],
                         rows: vec![0., 0.5, 1.],
                         cells: vec![],
+                        source_lines: vec![],
                     }),
                     lines: vec![],
                     bars: vec![],
