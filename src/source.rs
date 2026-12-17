@@ -573,7 +573,9 @@ impl Engine {
         let numbers = select_pages(pages, source.count())?;
         let mut result = self.empty_document(source, dpi, numbers.len());
         for number in numbers {
-            let page = self.recognize_page(source, number, dpi, skip_pdf_text, control)?;
+            let page = source.recognize_page(number, dpi, skip_pdf_text, control, |image| {
+                self.recognize(image, number, control)
+            })?;
             on_page(&page);
             result.pages.push(page);
         }
@@ -593,23 +595,27 @@ impl Engine {
             pages: Vec::with_capacity(capacity),
         }
     }
+}
 
+impl Source {
+    /// Only borrow the native model for inference, not rendering or glyph
+    /// processing. A bad PDF page need not invalidate a healthy model.
     pub(crate) fn recognize_page(
-        &mut self,
-        source: &Source,
+        &self,
         number: usize,
         dpi: u32,
         skip_pdf_text: bool,
         control: &Control,
+        recognize: impl FnOnce(&RgbImage) -> Result<Page>,
     ) -> Result<Page> {
         control.check()?;
         control.status(message!(
             "{number}/{}쪽 불러오는 중",
             "Loading page {number} of {}",
-            source.count()
+            self.count()
         ));
-        let mut image = source.render(number, dpi)?;
-        let glyphs = if let Some((pdf, page_number)) = source.pdf_page(number) {
+        let mut image = self.render(number, dpi)?;
+        let glyphs = if let Some((pdf, page_number)) = self.pdf_page(number) {
             let page = &pdf.pages()[page_number - 1];
             let glyphs =
                 crate::pdf_text::Glyphs::read(page, pixel_to_pdf(page, dpi)?.inverse(), &image);
@@ -620,8 +626,7 @@ impl Engine {
         } else {
             None
         };
-        let mut page = self
-            .recognize(&image, number, control)
+        let mut page = recognize(&image)
             .with_context(|| message!("{number}쪽 인식 실패", "OCR failed on page {number}"))?;
         if !skip_pdf_text && let Some(glyphs) = glyphs {
             glyphs.restore(&mut page);

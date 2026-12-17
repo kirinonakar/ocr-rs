@@ -118,7 +118,7 @@ impl Ocr {
             pages: self.pages,
             translate: self.translate,
         };
-        let mut engine = settings.load(assets, control)?;
+        let mut engine = batch::RecoveringEngine::load(assets, &settings, control)?;
         let mut translation = settings
             .translate
             .as_ref()
@@ -159,6 +159,16 @@ impl Ocr {
             }
             if outcome.partial() {
                 failures += 1;
+            }
+            for failure in &outcome.export_errors {
+                eprintln!(
+                    "Save failed · {} · {} · {}",
+                    failure.format.ext(),
+                    failure.path.display(),
+                    failure.error
+                );
+            }
+            if outcome.document_partial() {
                 eprintln!(
                     "Partial result · {} · {} pages processed",
                     job.path.display(),

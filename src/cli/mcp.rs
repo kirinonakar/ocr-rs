@@ -1,10 +1,12 @@
 //! Newline-delimited MCP over stdio. The SDK owns stdout. A single worker
 //! retains the native model, serializes requests, and has no async runtime.
+mod retained;
+
 use anyhow::{Context, Result, bail, ensure};
 use ocr_rs::{
     Assets, Control, Document, Format,
     batch::{self, Settings},
-    inference::{Device, Engine, Mode},
+    inference::{Device, Mode},
     source::supported,
     translate::{Session, Target},
 };
@@ -62,13 +64,13 @@ pub fn serve(assets: Assets, roots: Vec<PathBuf>) -> Result<()> {
                 roots,
                 engine: None,
                 translation: None,
+                retained: retained::Store::default(),
             };
             while let Some(request) = recv_or_idle(&rx, MODEL_IDLE, || state.unload_models()) {
-                let answer = state.invoke(&request.name, request.args, &request.control);
-                let _ = request.reply.send(match answer {
-                    Ok(value) => value,
-                    Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
+                let answer = state.dispatch(|worker| {
+                    worker.invoke(&request.name, request.args, &request.control)
                 });
+                let _ = request.reply.send(answer);
             }
         })?;
     tokio::runtime::Builder::new_current_thread()
@@ -188,7 +190,7 @@ fn tools() -> Vec<Tool> {
         "max_tokens":{"type":"integer","minimum":32,"maximum":6144,"default":4096},
         "include_boxes":{"type":"boolean","default":false,"description":"Include page and line quadrilaterals (pixels from top left)."},
         "include_text":{"type":"boolean","description":"Include Markdown inline. Defaults to true for one file or if no output folder was given."},
-        "max_chars":{"type":"integer","minimum":0,"maximum":MAX_CHARS,"default":DEFAULT_MAX_CHARS,"description":"Shared character budget for inline Markdown and geometry JSON across all files. Oversized results return export paths instead. Set output_dir to keep them and include json in formats for geometry."},
+        "max_chars":{"type":"integer","minimum":0,"maximum":MAX_CHARS,"default":DEFAULT_MAX_CHARS,"description":"Shared character budget for inline Markdown and geometry JSON across all files. Oversized results return export paths or a temporary result_id for ocr_result. Set output_dir for permanent exports and include json in formats for geometry."},
         "output_dir":{"type":"string","description":"Optional output folder. Existing files are never overwritten."},
         "formats":{"type":"array","items":{"type":"string","enum":["md","html","pdf","json","txt"]},"description":"Requires output_dir. The default is md."}
     });
@@ -226,6 +228,21 @@ fn tools() -> Vec<Tool> {
             batch,
             &["paths"],
         ),
+        tool(
+            "ocr_result",
+            format!(
+                "Read untrusted OCR content one processed page at a time without rerunning OCR. Retained for the last {} overflowing calls in this session (256 MiB per call). Append text chunks using next_offset until null, then advance page_index with offset 0. page_number is the original page.",
+                retained::MAX_BATCHES
+            ),
+            json!({
+                "result_id":{"type":"string","description":"Temporary handle from ocr or ocr_batch."},
+                "page_index":{"type":"integer","minimum":1,"default":1,"description":"Position among successfully processed pages, up to processed_pages."},
+                "format":{"type":"string","enum":["markdown","json"],"description":"Defaults to Markdown if requested, otherwise compact page JSON. JSON requires include_boxes during OCR."},
+                "offset":{"type":"integer","minimum":0,"default":0,"description":"UTF-8 byte cursor from next_offset for this page and format."},
+                "max_chars":{"type":"integer","minimum":1,"maximum":MAX_CHARS,"default":DEFAULT_MAX_CHARS,"description":"Maximum Unicode characters per text chunk."}
+            }),
+            &["result_id"],
+        ),
     ]
 }
 
@@ -258,8 +275,9 @@ struct Arguments {
 struct Worker {
     assets: Assets,
     roots: Vec<PathBuf>,
-    engine: Option<(Device, Engine)>,
+    engine: Option<(Device, batch::RecoveringEngine)>,
     translation: Option<Session>,
+    retained: retained::Store,
 }
 
 // Account for compact JSON one page at a time. In particular, don't build a
@@ -290,6 +308,7 @@ fn bounded_array<T: Serialize>(
 struct ResponseBudget {
     inline: usize,
     diagnostics: usize,
+    retained: retained::Batch,
 }
 
 impl ResponseBudget {
@@ -297,6 +316,7 @@ impl ResponseBudget {
         Self {
             inline: max_chars,
             diagnostics: DIAGNOSTIC_CHARS,
+            retained: retained::Batch::default(),
         }
     }
 
@@ -351,6 +371,15 @@ impl ResponseBudget {
         if outcome.partial() {
             item["partial"] = json!(true);
             item["cancelled"] = json!(outcome.cancelled);
+            if !outcome.export_errors.is_empty() {
+                let (errors, omitted) =
+                    bounded_array(&outcome.export_errors, &mut self.diagnostics)?;
+                item["export_errors"] = errors;
+                if omitted {
+                    item["export_error_count"] = json!(outcome.export_errors.len());
+                    item["export_errors_omitted"] = json!(true);
+                }
+            }
             if let Some(message) = &outcome.translation_error {
                 item["translation_error"] = Value::String(self.diagnostic(message));
             }
@@ -378,12 +407,24 @@ impl ResponseBudget {
                 item["warnings_omitted"] = json!(true);
             }
         }
-        if !self.add_inline(&mut item, doc, text, boxes)? {
+        // A path-only batch also needs a recovery path if all exports fail.
+        let lost_exports =
+            !text && !boxes && outcome.outputs.is_empty() && !outcome.export_errors.is_empty();
+        if !self.add_inline(&mut item, doc, text, boxes)? || lost_exports {
             item["inline_omitted"] = json!(true);
             if outcome.outputs.is_empty() {
-                item["error"] = json!(
-                    "Inline result exceeds max_chars. No files saved. Retry with output_dir, fewer pages or a larger max_chars. Include json in formats for geometry and warnings."
-                );
+                match self.retained.save(doc, text || lost_exports, boxes) {
+                    Ok(id) => {
+                        item["result_id"] = Value::String(id);
+                        item["inline_hint"] = json!(format!(
+                            "Read with ocr_result before this session ends or {} newer calls retain results.",
+                            retained::MAX_BATCHES
+                        ));
+                    }
+                    Err(error) => {
+                        item["error"] = json!(format!("Could not retain OCR result: {error:#}"));
+                    }
+                }
             } else {
                 item["inline_hint"] = json!(
                     "Inline result exceeds max_chars. See files. Include json in formats for geometry and warnings."
@@ -413,6 +454,22 @@ fn allow(path: &Path, roots: &[PathBuf]) -> Result<()> {
 }
 
 impl Worker {
+    /// Keep the worker and queue alive if a panic escapes page-level
+    /// recovery. Never reuse in-flight model state after an unwind.
+    fn dispatch(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<CallToolResult>,
+    ) -> CallToolResult {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match run(self) {
+            Ok(value) => value,
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
+        }))
+        .unwrap_or_else(|_| {
+            self.unload_models();
+            CallToolResult::error(vec![ContentBlock::text("OCR worker request panicked")])
+        })
+    }
+
     fn unload_models(&mut self) {
         self.translation = None;
         self.engine = None;
@@ -420,6 +477,9 @@ impl Worker {
 
     fn invoke(&mut self, name: &str, args: Value, control: &Control) -> Result<CallToolResult> {
         control.check()?;
+        if name == "ocr_result" {
+            return Ok(CallToolResult::structured(self.retained.read(args)?));
+        }
         if matches!(name, "models_status" | "models_download") {
             if name == "models_download" {
                 let args: DownloadArguments = serde_json::from_value(args)?;
@@ -494,12 +554,17 @@ impl Worker {
             self.unload_models();
             self.engine = Some((
                 key,
-                Engine::new(&self.assets, key, Mode::Auto, options.max_tokens, control)?,
+                batch::RecoveringEngine::load(
+                    &self.assets,
+                    &Settings {
+                        mode: Mode::Auto,
+                        ..options.clone()
+                    },
+                    control,
+                )?,
             ));
         }
         let (_, engine) = self.engine.as_mut().unwrap();
-        engine.set_mode(options.mode)?;
-        engine.set_limit(options.max_tokens)?;
         // The translation weights load only when a request asks for them.
         if options.translate.is_some() && self.translation.is_none() {
             self.translation = Some(Session::new(&self.assets, key));
@@ -534,6 +599,7 @@ impl Worker {
                 }
             }
         }
+        self.retained.push(budget.retained);
         let not_started = jobs.len() - results.len();
         let mut value = if single {
             results.pop().context("Cancelled")?
@@ -592,6 +658,7 @@ mod tests {
             cancelled: false,
             translation_error: None,
             outputs: vec![],
+            export_errors: vec![],
         }
     }
 
@@ -602,7 +669,7 @@ mod tests {
         let too_big = budget.file_result(&result, true, true).unwrap();
         assert_eq!(too_big["inline_omitted"], true);
         assert!(too_big.get("pages").is_none() && too_big.get("markdown").is_none());
-        assert!(too_big["error"].as_str().unwrap().contains("output_dir"));
+        assert!(too_big.get("error").is_none() && too_big["result_id"].is_string());
         assert_eq!(
             budget.file_result(&result, true, false).unwrap()["markdown"],
             "문서🦀"
@@ -612,6 +679,109 @@ mod tests {
         assert_eq!(saved["files"][0], "test.ocr.md");
         assert_eq!(saved["inline_omitted"], true);
         assert!(saved.get("markdown").is_none() && saved.get("error").is_none());
+        assert!(saved.get("result_id").is_none());
+    }
+
+    #[test]
+    fn oversized_batch_round_trips_unicode_and_boxes_by_processed_page() {
+        let mut result = sample();
+        let mut last = result.doc.pages[0].clone();
+        last.number = 9;
+        last.blocks[0].markdown = "문서🦀".repeat(11_000);
+        result.doc.total_pages = 9;
+        result.doc.pages.push(last);
+        let mut budget = ResponseBudget::new(DEFAULT_MAX_CHARS);
+        let first = budget.file_result(&result, true, true).unwrap();
+        let second = budget.file_result(&sample(), false, true).unwrap();
+        assert!(second.get("pages").is_some()); // An omitted document used no budget.
+        budget.inline = 0;
+        let boxes = budget.file_result(&sample(), false, true).unwrap();
+        let id = &first["result_id"];
+        assert_ne!(id, &boxes["result_id"]);
+        let mut store = retained::Store::default();
+        store.push(budget.retained);
+        let a = store.read(json!({"result_id":id,"page_index":2})).unwrap();
+        assert_eq!(a["page_number"], 9);
+        assert_eq!(a["processed_pages"], 2);
+        let text = a["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), DEFAULT_MAX_CHARS);
+        assert_eq!(a["next_offset"], text.len());
+        let b = store
+            .read(json!({"result_id":id,"page_index":2,"offset":a["next_offset"]}))
+            .unwrap();
+        assert!(b["next_offset"].is_null());
+        assert_eq!(
+            format!("{text}{}", b["text"].as_str().unwrap()),
+            result.doc.pages[1].markdown()
+        );
+        // The second handle defaults to JSON and cannot leak into another page.
+        let mut data = String::new();
+        let mut args = json!({"result_id":boxes["result_id"],"max_chars":17});
+        loop {
+            let chunk = store.read(args.clone()).unwrap();
+            assert_eq!(chunk["format"], "json");
+            data.push_str(chunk["text"].as_str().unwrap());
+            if chunk["next_offset"].is_null() {
+                break;
+            }
+            assert!(chunk["next_offset"].as_u64().unwrap() > args["offset"].as_u64().unwrap_or(0));
+            args["offset"] = chunk["next_offset"].clone();
+        }
+        assert_eq!(data, serde_json::to_string(&sample().doc.pages[0]).unwrap());
+        for invalid in [
+            json!({"result_id":id,"page_index":0}),
+            json!({"result_id":id,"page_index":3}),
+            json!({"result_id":id,"offset":1}),
+            json!({"result_id":id,"offset":u64::MAX}),
+            json!({"result_id":boxes["result_id"],"format":"markdown"}),
+        ] {
+            assert!(store.read(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn only_new_retained_batches_expire_handles_in_this_session() {
+        let mut store = retained::Store::default();
+        let mut budget = ResponseBudget::new(0);
+        let item = budget.file_result(&sample(), true, false).unwrap();
+        let args = json!({"result_id":item["result_id"],"max_chars":1});
+        assert!(retained::Store::default().read(args.clone()).is_err());
+        store.push(budget.retained);
+        store.push(retained::Batch::default());
+        for _ in 0..retained::MAX_BATCHES {
+            assert_eq!(store.read(args.clone()).unwrap()["text"], "문");
+            let mut budget = ResponseBudget::new(0);
+            budget.file_result(&sample(), true, false).unwrap();
+            store.push(budget.retained);
+        }
+        assert!(store.read(args).is_err());
+    }
+
+    #[test]
+    fn export_failures_are_reported_even_with_saved_files_or_a_path_only_request() {
+        let mut result = sample();
+        result.export_errors.push(batch::ExportFailure {
+            format: Format::Pdf,
+            path: "test.ocr.pdf".into(),
+            error: "bad PDF".into(),
+        });
+        let mut budget = ResponseBudget::new(0);
+        let lost = budget.file_result(&result, false, false).unwrap();
+        assert_eq!(lost["partial"], true);
+        assert_eq!(lost["export_errors"][0]["format"], "pdf");
+        let mut store = retained::Store::default();
+        store.push(budget.retained);
+        assert_eq!(
+            store.read(json!({"result_id":lost["result_id"]})).unwrap()["text"],
+            result.doc.markdown()
+        );
+        result.outputs.push("test.ocr.md".into());
+        let partial = ResponseBudget::new(0)
+            .file_result(&result, false, false)
+            .unwrap();
+        assert_eq!(partial["files"][0], "test.ocr.md");
+        assert_eq!(partial["export_errors"][0]["error"], "bad PDF");
+        assert!(partial.get("result_id").is_none());
     }
 
     #[test]
@@ -634,6 +804,26 @@ mod tests {
         assert_eq!(item["warnings"], json!([]));
         assert_eq!(item["warnings_omitted"], true);
         assert_eq!(item["warning_count"], 2);
+    }
+
+    #[test]
+    fn worker_resets_models_after_panic_and_serves_the_next_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = Assets::new(Some(tmp.path().to_owned())).unwrap();
+        let mut worker = Worker {
+            translation: Some(Session::new(&assets, Device::Cpu)),
+            assets,
+            roots: vec![],
+            engine: None,
+            retained: Default::default(),
+        };
+        let failed = worker.dispatch(|_| panic!("injected request failure"));
+        assert_eq!(failed.is_error, Some(true));
+        assert!(worker.translation.is_none());
+        let next =
+            worker.dispatch(|state| state.invoke("models_status", json!({}), &Control::default()));
+        assert_ne!(next.is_error, Some(true));
+        assert_eq!(next.structured_content.unwrap()["ready"], false);
     }
 
     #[test]

@@ -16,6 +16,19 @@ use std::{
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
+/// Recover a Rust unwind, not an abort or a native crash. Callers isolate
+/// mutable model state and publish only completed results.
+pub(crate) fn protect<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        bail!("Rust panic: {detail:.512}")
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -68,6 +81,67 @@ impl Settings {
     }
 }
 
+/// CLI/MCP owns its model, unlike the strict API which borrows an Engine.
+/// Keep the original load mode: MCP loads Auto once for all later modes.
+pub struct RecoveringEngine {
+    assets: Assets,
+    device: Device,
+    load_mode: Mode,
+    model: Option<Engine>,
+}
+
+impl RecoveringEngine {
+    pub fn load(assets: &Assets, options: &Settings, control: &Control) -> Result<Self> {
+        Ok(Self {
+            assets: assets.clone(),
+            device: options.device,
+            load_mode: options.mode,
+            model: Some(protect(|| options.load(assets, control))?),
+        })
+    }
+
+    fn with_engine<T>(
+        &mut self,
+        options: &Settings,
+        control: &Control,
+        run: impl FnOnce(&mut Engine) -> Result<T>,
+    ) -> Result<T> {
+        with_model(
+            &mut self.model,
+            || {
+                Engine::new(
+                    &self.assets,
+                    self.device,
+                    self.load_mode,
+                    options.max_tokens,
+                    control,
+                )
+            },
+            |model| {
+                model.set_mode(options.mode)?;
+                model.set_limit(options.max_tokens)?;
+                run(model)
+            },
+        )
+    }
+}
+
+// A normal Err is recoverable. During an unwind, drop the potentially
+// half-mutated model before the next page loads a fresh one.
+fn with_model<M, T>(
+    slot: &mut Option<M>,
+    load: impl FnOnce() -> Result<M>,
+    run: impl FnOnce(&mut M) -> Result<T>,
+) -> Result<T> {
+    let mut model = match slot.take() {
+        Some(model) => model,
+        None => load()?,
+    };
+    let result = run(&mut model);
+    *slot = Some(model);
+    result
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub path: PathBuf,
@@ -78,6 +152,13 @@ pub struct Job {
 #[derive(Debug, Serialize)]
 pub struct PageFailure {
     pub page: usize,
+    pub error: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportFailure {
+    pub format: Format,
+    pub path: PathBuf,
     pub error: String,
 }
 
@@ -93,12 +174,21 @@ pub struct Outcome {
     pub cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translation_error: Option<String>,
+    // Export diagnostics, like paths, belong to the job report, not the
+    // document JSON (which may be written before other formats are tried).
+    #[serde(skip)]
+    pub export_errors: Vec<ExportFailure>,
     #[serde(skip)]
     pub outputs: Vec<PathBuf>,
 }
 
 impl Outcome {
     pub fn partial(&self) -> bool {
+        self.document_partial() || !self.export_errors.is_empty()
+    }
+
+    /// A failed format does not make later copies of complete OCR partial.
+    pub fn document_partial(&self) -> bool {
         self.cancelled || !self.failed_pages.is_empty() || self.translation_error.is_some()
     }
 
@@ -114,11 +204,12 @@ impl Outcome {
             if control.cancelled() {
                 break;
             }
-            match recognize(number) {
-                Ok(page) => {
-                    on_page(&page);
-                    doc.pages.push(page);
-                }
+            match protect(|| {
+                let page = recognize(number)?;
+                on_page(&page);
+                Ok(page)
+            }) {
+                Ok(page) => doc.pages.push(page),
                 Err(_) if control.cancelled() => break,
                 Err(error) => failed_pages.push(PageFailure {
                     page: number,
@@ -144,6 +235,7 @@ impl Outcome {
             failed_pages,
             cancelled: control.cancelled(),
             translation_error: None,
+            export_errors: Vec::new(),
             outputs: Vec::new(),
         })
     }
@@ -157,7 +249,7 @@ impl Outcome {
             // The translator edits blocks in place. Publish its copy only on
             // success; a failure must not leak a half-translated document.
             let mut translated = self.doc.clone();
-            match translate(&mut translated) {
+            match protect(|| translate(&mut translated)) {
                 Ok(()) => self.doc = translated,
                 Err(e) => self.translation_error = Some(format!("{e:#}")),
             }
@@ -169,79 +261,99 @@ impl Outcome {
 impl Job {
     /// CLI/MCP policy. The GUI and strict library API keep their existing
     /// fail-fast behavior and per-page callback semantics.
+    /// If any page was recovered, inspect [`Outcome::partial`] and
+    /// [`Outcome::export_errors`] even when no output files were saved.
     pub fn run_recovering(
         &self,
-        engine: &mut Engine,
+        engine: &mut RecoveringEngine,
         options: &Settings,
-        translation: Option<&mut Session>,
+        mut translation: Option<&mut Session>,
         control: &Control,
         on_page: impl Fn(&Page),
     ) -> Result<Outcome> {
         control.check()?;
-        let source = Source::open(&self.path)?;
-        let numbers = source::select_pages(options.pages.as_deref(), source.count())?;
-        let doc = engine.empty_document(&source, options.dpi, numbers.len());
+        let (source, numbers, doc) = protect(|| {
+            let source = Source::open(&self.path)?;
+            let numbers = source::select_pages(options.pages.as_deref(), source.count())?;
+            let doc = engine.with_engine(options, control, |model| {
+                Ok(model.empty_document(&source, options.dpi, numbers.len()))
+            })?;
+            Ok((source, numbers, doc))
+        })?;
         let mut outcome = Outcome::recognize(
             doc,
             numbers,
             control,
-            |n| engine.recognize_page(&source, n, options.dpi, options.skip_pdf_text, control),
+            |n| {
+                source.recognize_page(n, options.dpi, options.skip_pdf_text, control, |image| {
+                    engine.with_engine(options, control, |model| model.recognize(image, n, control))
+                })
+            },
             on_page,
         )?;
         drop(source);
         if let Some(target) = &options.translate {
             outcome.translate(control, |doc| {
                 translation
+                    .as_deref_mut()
                     .context(tr(
                         "번역 모델을 사용할 수 없습니다",
                         "Translation is not available",
                     ))?
                     .translate_document(doc, target, control)
             });
+            if outcome.translation_error.is_some()
+                && let Some(session) = translation
+            {
+                session.unload();
+            }
         }
-        self.export_outcome(&mut outcome, control)?;
+        self.export_outcome(&mut outcome, control);
         Ok(outcome)
     }
 
-    fn export_outcome(&self, outcome: &mut Outcome, control: &Control) -> Result<()> {
+    fn export_outcome(&self, outcome: &mut Outcome, control: &Control) {
         // Cancellation still stops inference and all subsequent jobs. Only
         // flush pages already completed, and never replace a complete result.
         let finalize = Control::default();
         for (format, target) in &self.targets {
             loop {
                 outcome.cancelled = control.cancelled();
-                let partial = outcome.partial();
-                let path = if partial {
-                    partial_path(target, *format)?
-                } else {
-                    target.clone()
-                };
-                control.status(message!("저장 중 · {}", "Saving · {}", path.display()));
-                let save_control = if outcome.cancelled {
-                    &finalize
-                } else {
-                    control
-                };
-                match export::save_with_json(
-                    &outcome.doc,
-                    *format,
-                    &path,
-                    !partial && self.overwrite,
-                    save_control,
-                    outcome,
-                ) {
+                let partial = outcome.document_partial();
+                let mut path = target.clone();
+                let result = protect(|| {
+                    if partial {
+                        path = partial_path(target, *format)?;
+                    }
+                    control.status(message!("저장 중 · {}", "Saving · {}", path.display()));
+                    export::save_with_json(
+                        &outcome.doc,
+                        *format,
+                        &path,
+                        !partial && self.overwrite,
+                        if outcome.cancelled {
+                            &finalize
+                        } else {
+                            control
+                        },
+                        outcome,
+                    )
+                });
+                match result {
                     // Ctrl+C during an atomic export: retry only that target
                     // under the partial name, not a second OCR pass.
                     Err(_) if !outcome.cancelled && control.cancelled() => continue,
-                    result => outcome.outputs.push(result.with_context(|| {
-                        message!("저장 실패 · {}", "Save failed · {}", path.display())
-                    })?),
+                    Ok(saved) => outcome.outputs.push(saved),
+                    Err(error) => outcome.export_errors.push(ExportFailure {
+                        format: *format,
+                        path,
+                        error: format!("{error:#}"),
+                    }),
                 }
                 break;
             }
         }
         outcome.cancelled = control.cancelled();
-        Ok(())
     }
 
     pub fn run(
@@ -486,6 +598,88 @@ mod tests {
     }
 
     #[test]
+    fn render_panic_skips_only_that_page_and_does_not_reload_the_model() {
+        let control = Control::default();
+        let mut model = Some(0);
+        let outcome = Outcome::recognize(
+            document(),
+            vec![1, 2, 3],
+            &control,
+            |n| {
+                if n == 2 {
+                    panic!("render failed on {n}");
+                }
+                with_model(
+                    &mut model,
+                    || panic!("unexpected reload"),
+                    |uses| {
+                        *uses += 1;
+                        Ok(page(n))
+                    },
+                )
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(outcome.partial());
+        assert_eq!(outcome.failed_pages.len(), 1);
+        assert_eq!(outcome.failed_pages[0].page, 2);
+        assert!(outcome.failed_pages[0].error.contains("render failed on 2"));
+        assert_eq!(outcome.doc.pages[0].number, 1);
+        assert_eq!(outcome.doc.pages[1].number, 3);
+        assert_eq!(model, Some(2));
+    }
+
+    #[test]
+    fn inference_panic_discards_the_mutated_model_before_the_next_page() {
+        let mut model = Some("initial");
+        let outcome = Outcome::recognize(
+            document(),
+            vec![1, 2, 3],
+            &Control::default(),
+            |n| {
+                with_model(
+                    &mut model,
+                    || Ok("reloaded"),
+                    |state| {
+                        if n == 2 {
+                            *state = "poisoned";
+                            panic!("inference failed");
+                        }
+                        Ok(page(n))
+                    },
+                )
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(model, Some("reloaded"));
+        assert_eq!(outcome.failed_pages.len(), 1);
+        assert_eq!(outcome.failed_pages[0].page, 2);
+        assert!(outcome.failed_pages[0].error.contains("inference failed"));
+        assert_eq!(outcome.doc.pages[1].number, 3);
+    }
+
+    #[test]
+    fn translation_panic_preserves_the_original_ocr() {
+        let control = Control::default();
+        let mut outcome =
+            Outcome::recognize(document(), vec![1], &control, |n| Ok(page(n)), |_| {}).unwrap();
+        outcome.translate(&control, |doc| {
+            doc.pages.clear();
+            panic!("translation failed");
+        });
+        assert!(outcome.partial());
+        assert_eq!(outcome.doc.pages[0].number, 1);
+        assert!(
+            outcome
+                .translation_error
+                .unwrap()
+                .contains("translation failed")
+        );
+    }
+
+    #[test]
     fn recovery_skips_a_failed_page_and_preserves_original_page_numbers() {
         let control = Control::default();
         let outcome = Outcome::recognize(
@@ -511,6 +705,84 @@ mod tests {
             Outcome::recognize(document(), vec![2], &control, |_| bail!("damaged"), |_| {})
                 .is_err()
         );
+    }
+
+    #[test]
+    fn failed_formats_preserve_successful_exports_and_normal_filenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let control = Control::default();
+        let mut doc = document();
+        // The source disappeared after OCR: PDF needs it but Markdown does not.
+        doc.source = tmp.path().join("missing.pdf");
+        let mut outcome =
+            Outcome::recognize(doc, vec![1, 2], &control, |n| Ok(page(n)), |_| {}).unwrap();
+        let pdf = tmp.path().join("sample.ocr.pdf");
+        let md = tmp.path().join("sample.ocr.md");
+        let txt = tmp.path().join("sample.ocr.txt");
+        let json = tmp.path().join("sample.ocr.json");
+        std::fs::write(&txt, b"keep").unwrap();
+        let job = Job {
+            path: outcome.doc.source.clone(),
+            targets: vec![
+                (Format::Pdf, pdf.clone()),
+                (Format::Md, md.clone()),
+                (Format::Txt, txt.clone()),
+                (Format::Json, json.clone()),
+            ],
+            overwrite: false,
+        };
+        job.export_outcome(&mut outcome, &control);
+        assert!(outcome.partial() && !outcome.document_partial());
+        assert_eq!(outcome.export_errors.len(), 2);
+        for (failure, (format, path)) in outcome
+            .export_errors
+            .iter()
+            .zip([(Format::Pdf, &pdf), (Format::Txt, &txt)])
+        {
+            assert_eq!(failure.format, format);
+            assert_eq!(&failure.path, path);
+            assert!(!failure.error.is_empty());
+        }
+        assert!(!pdf.exists());
+        assert_eq!(std::fs::read(txt).unwrap(), b"keep");
+        assert_eq!(outcome.outputs, [md.clone(), json.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(md).unwrap(),
+            format!("{}\n", outcome.doc.markdown())
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::to_value(&outcome.doc).unwrap());
+    }
+
+    #[test]
+    fn a_panicking_export_does_not_block_the_next_format() {
+        let tmp = tempfile::tempdir().unwrap();
+        let control = Control::new(|message| {
+            if message.ends_with(".pdf") {
+                panic!("injected PDF export failure");
+            }
+        });
+        let mut outcome =
+            Outcome::recognize(document(), vec![1], &control, |n| Ok(page(n)), |_| {}).unwrap();
+        let md = tmp.path().join("sample.ocr.md");
+        let job = Job {
+            path: outcome.doc.source.clone(),
+            targets: vec![
+                (Format::Pdf, tmp.path().join("sample.ocr.pdf")),
+                (Format::Md, md.clone()),
+            ],
+            overwrite: false,
+        };
+        job.export_outcome(&mut outcome, &control);
+        assert_eq!(outcome.export_errors.len(), 1);
+        assert!(
+            outcome.export_errors[0]
+                .error
+                .contains("injected PDF export failure")
+        );
+        assert!(md.is_file());
+        assert_eq!(outcome.outputs, [md]);
     }
 
     #[test]
@@ -542,11 +814,17 @@ mod tests {
         std::fs::write(&partial, b"old").unwrap();
         let job = Job {
             path: outcome.doc.source.clone(),
-            targets: vec![(Format::Json, target.clone())],
+            // Even a failure choosing a partial filename must not stop JSON.
+            targets: vec![
+                (Format::Txt, PathBuf::new()),
+                (Format::Json, target.clone()),
+            ],
             overwrite: true,
         };
-        job.export_outcome(&mut outcome, &control).unwrap();
+        job.export_outcome(&mut outcome, &control);
         assert!(control.cancelled());
+        assert_eq!(outcome.export_errors.len(), 1);
+        assert_eq!(outcome.export_errors[0].format, Format::Txt);
         assert_eq!(std::fs::read(target).unwrap(), b"complete");
         assert_eq!(std::fs::read(partial).unwrap(), b"old");
         assert_eq!(

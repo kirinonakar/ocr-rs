@@ -97,19 +97,30 @@ fn handshake_list_status_and_allow_root() {
         .collect::<Vec<_>>();
     assert_eq!(
         names,
-        ["models_status", "models_download", "ocr", "ocr_batch"]
+        [
+            "models_status",
+            "models_download",
+            "ocr",
+            "ocr_batch",
+            "ocr_result"
+        ]
     );
     let download = &tools["tools"][1];
     assert_eq!(
         download["inputSchema"]["properties"]["ocr_only"]["default"],
         false
     );
-    for tool in &tools["tools"].as_array().unwrap()[2..] {
+    for tool in &tools["tools"].as_array().unwrap()[2..4] {
         let properties = &tool["inputSchema"]["properties"];
         assert_eq!(properties["translate"]["type"], "string");
         assert!(properties["translate"].get("default").is_none());
         assert_eq!(properties["max_chars"]["default"], 32_000);
     }
+    let read = &tools["tools"][4]["inputSchema"];
+    assert_eq!(read["required"], json!(["result_id"]));
+    assert_eq!(read["properties"]["max_chars"]["minimum"], 1);
+    assert_eq!(read["properties"]["max_chars"]["default"], 32_000);
+    assert_eq!(read["additionalProperties"], false);
     let status = client.request(
         3,
         "tools/call",
@@ -141,6 +152,45 @@ fn handshake_list_status_and_allow_root() {
             .contains("Path is outside the allowed folders"),
         "{bad}"
     );
+}
+
+#[test]
+fn result_lookup_accepts_only_session_handles_without_loading_ocr() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let mut client = Client::with_model_dir(Some(dir.path()));
+    client.handshake();
+    for (id, args, message) in [
+        (
+            2,
+            json!({"result_id":"../elsewhere.txt"}),
+            "expired result_id",
+        ),
+        (3, json!({"result_id":"x","max_chars":0}), "max_chars"),
+        (
+            4,
+            json!({"result_id":"x","max_chars":1_000_001}),
+            "max_chars",
+        ),
+        (
+            5,
+            json!({"result_id":"x","path":"README.md"}),
+            "unknown field",
+        ),
+    ] {
+        let result = client.request(
+            id,
+            "tools/call",
+            json!({"name":"ocr_result","arguments":args}),
+        );
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{result}"
+        );
+    }
 }
 
 #[test]
@@ -194,12 +244,34 @@ fn native_mcp_single_and_batch() {
     let mut args =
         json!({"path":"tmp/fixtures/한글 日本語.png","max_chars":1,"include_boxes":true});
     let limited = client.request(4, "tools/call", json!({"name":"ocr","arguments":args}));
-    assert_eq!(limited["isError"], true, "{limited}");
+    assert_eq!(limited["isError"], false, "{limited}");
     assert_eq!(limited["structuredContent"]["inline_omitted"], true);
     assert_eq!(limited["structuredContent"]["files"], json!([]));
+    let id = &limited["structuredContent"]["result_id"];
+    assert!(id.is_string());
+    let read = client.request(
+        5,
+        "tools/call",
+        json!({"name":"ocr_result","arguments":{"result_id":id}}),
+    );
+    assert_eq!(read["isError"], false, "{read}");
+    assert!(
+        read["structuredContent"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("日本語")
+    );
+    let read = client.request(
+        6,
+        "tools/call",
+        json!({"name":"ocr_result","arguments":{"result_id":id,"format":"json"}}),
+    );
+    let page: Value =
+        serde_json::from_str(read["structuredContent"]["text"].as_str().unwrap()).unwrap();
+    assert!(page["blocks"][0]["lines"].is_array());
     args["output_dir"] = json!(out.path());
     args["formats"] = json!(["json"]);
-    let saved = client.request(5, "tools/call", json!({"name":"ocr","arguments":args}));
+    let saved = client.request(7, "tools/call", json!({"name":"ocr","arguments":args}));
     assert_eq!(saved["isError"], false, "{saved}");
     let result = &saved["structuredContent"];
     assert_eq!(result["inline_omitted"], true);
