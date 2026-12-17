@@ -106,6 +106,21 @@ impl Engine {
         if uniform(image) {
             return Ok(page);
         }
+        let (mut regions, correction) = if self.mode == Mode::Auto
+            && let Some(layout) = &mut self.layout
+        {
+            control.status(message!(
+                "{number}쪽 · PP-DocLayoutV4 분석 중",
+                "Page {number} · Analyzing layout with PP-DocLayoutV4"
+            ));
+            layout.detect(image)?
+        } else {
+            (vec![Region::whole(image, self.mode)], None)
+        };
+        control.check()?;
+        let corrected = correction.as_ref().map(|plan| plan.apply(image));
+        let image = corrected.as_ref().unwrap_or(image);
+        (page.width, page.height) = image.dimensions();
         // Keep the llama context on its owning thread. Only the separate
         // ONNX session is borrowed by the detector worker.
         let mut detector = self.detector.take();
@@ -114,7 +129,10 @@ impl Engine {
                 .as_mut()
                 .filter(|_| self.mode == Mode::Auto)
                 .map(|d| scope.spawn(move || d.detect(image)));
-            let result = self.read_regions(image, number, control, &mut page);
+            if self.mode == Mode::Auto && self.layout.is_some() {
+                Layout::supplement(image, &mut regions);
+            }
+            let result = self.read_regions(image, number, control, &mut page, regions);
             let boxes = job.map(|j| {
                 j.join()
                     .unwrap_or_else(|_| anyhow::bail!("PP-OCRv6 worker failed"))
@@ -130,7 +148,11 @@ impl Engine {
         });
         self.detector = detector;
         let boxes = outcome?;
-        self.finish_page(image, page, &boxes, control)
+        let mut page = self.finish_page(image, page, &boxes, control)?;
+        if let Some(plan) = correction {
+            plan.restore(&mut page);
+        }
+        Ok(page)
     }
 
     fn read_regions(
@@ -139,18 +161,8 @@ impl Engine {
         number: usize,
         control: &Control,
         page: &mut Page,
+        mut regions: Vec<Region>,
     ) -> Result<()> {
-        let mut regions = if self.mode == Mode::Auto
-            && let Some(layout) = &mut self.layout
-        {
-            control.status(message!(
-                "{number}쪽 · PP-DocLayoutV4 분석 중",
-                "Page {number} · Analyzing layout with PP-DocLayoutV4"
-            ));
-            layout.detect(image)?
-        } else {
-            vec![Region::whole(image, self.mode)]
-        };
         if regions.is_empty() {
             page.warnings.push(
                 tr(
@@ -160,6 +172,16 @@ impl Engine {
                 .to_owned(),
             );
             regions.push(Region::whole(image, Mode::Spotting));
+        }
+        if image.width().max(image.height()) <= 1000
+            && regions.iter().any(|r| r.mode == Mode::Chart)
+            && regions.len() >= 8
+        {
+            for region in &mut regions {
+                if region.kind == "text" && region.quad.dimensions().1 <= 40. {
+                    region.mode = Mode::Text;
+                }
+            }
         }
         let mut reads = std::collections::VecDeque::new();
         for (index, &region) in regions.iter().enumerate() {
@@ -182,7 +204,7 @@ impl Engine {
                         r.kind != "vertical_text" && pixels < 9_000_000.
                     })
                     .map(|&r| {
-                        let (im, b) = layout::crop(image, r);
+                        let (im, b) = small_crop(image, r);
                         let (im, b) = pad_thin(im, b);
                         (im, b, r.mode)
                     })
@@ -208,7 +230,7 @@ impl Engine {
                 }
                 continue;
             }
-            let (mut crop, bounds) = layout::crop(image, region);
+            let (mut crop, bounds) = small_crop(image, region);
             if region.kind == "vertical_text" {
                 super::geometry::clear_edge(&mut crop);
                 let mut lines = Vec::new();
@@ -284,6 +306,83 @@ impl Engine {
         Ok(())
     }
 
+    fn read_small_labels(
+        &mut self,
+        image: &RgbImage,
+        page: &mut Page,
+        boxes: &[Quad],
+        control: &Control,
+    ) -> Result<()> {
+        super::refine::repeated_headings(&mut page.blocks);
+        let mut small = Vec::new();
+        for &q in boxes {
+            let (w, h) = q.dimensions();
+
+            if (6.0..=35.0).contains(&h)
+                && w > h * 1.4
+                && !page.blocks.iter().any(|b| {
+                    b.quad.contains(q.point(0.5, 0.5)) || b.quad.overlap(q) > q.area() * 0.4
+                })
+            {
+                let mut region = Region::whole(image, Mode::Text);
+                region.quad = q;
+                small.push(region);
+            }
+        }
+        // A photograph can contain a single small label. Read its detected
+        // strip when spotting produced only detached digits.
+        for block in &mut page.blocks {
+            if block.kind != "image"
+                || !block
+                    .text
+                    .split_whitespace()
+                    .all(|s| s.parse::<u32>().is_ok())
+            {
+                continue;
+            }
+            let mut inside = boxes
+                .iter()
+                .filter(|q| block.quad.contains(q.point(0.5, 0.5)));
+            let Some(&q) = inside.next() else { continue };
+            if inside.next().is_some() || q.dimensions().1 > 35. {
+                continue;
+            }
+            let mut region = Region::whole(image, Mode::Text);
+            region.quad = q;
+            let crop = small_crop(image, region).0;
+            let read =
+                self.recognizer
+                    .generate(&crop, Mode::Text, self.max_tokens.min(64), control)?;
+            if read.warning.is_none()
+                && read.text.chars().any(char::is_alphabetic)
+                && block.text.split_whitespace().any(|s| read.text.contains(s))
+            {
+                block.lines = structure::estimate_lines(&read.text, q);
+                super::refine::update_text(block);
+            }
+        }
+        if !small.is_empty() {
+            small.truncate(24);
+            let start = page.blocks.len();
+            self.read_regions(image, page.number, control, page, small)?;
+            // Insert missed entries before the next row in the same column.
+            let extra = page.blocks.split_off(start);
+            for block in extra {
+                let [x, y] = block.quad.point(0.5, 0.5);
+                let index = page
+                    .blocks
+                    .iter()
+                    .position(|b| {
+                        let [l, t, r, _] = b.quad.bounds();
+                        x >= l && x <= r && t > y
+                    })
+                    .unwrap_or(page.blocks.len());
+                page.blocks.insert(index, block);
+            }
+        }
+        Ok(())
+    }
+
     fn finish_page(
         &mut self,
         image: &RgbImage,
@@ -292,6 +391,12 @@ impl Engine {
         control: &Control,
     ) -> Result<Page> {
         let (width, height) = image.dimensions();
+        if width.max(height) <= 1000
+            && page.blocks.iter().any(|b| b.kind == "chart")
+            && boxes.len() >= 10
+        {
+            self.read_small_labels(image, &mut page, boxes, control)?;
+        }
         // Locations from padded crops may extend just beyond the original.
         for block in &mut page.blocks {
             control.check()?;
@@ -483,6 +588,17 @@ impl Engine {
                     &generate(&mut self.recognizer, Mode::Spotting, warnings)?,
                     bounds,
                 );
+                if table {
+                    if let Some(grid) = structure::receipt(&labels, region.quad, &text) {
+                        text = grid.text;
+                        markdown = grid.markdown;
+                        lines = grid.lines;
+                        structure = grid.table;
+                    }
+                } else if let Some(grid) = structure::chart_values(&labels, region.quad, &text) {
+                    text = grid.text;
+                    markdown = grid.markdown;
+                }
                 if let Some(grid) = &mut structure
                     && grid.columns.len() == 2
                     && (grid.cells.len() == 1
@@ -531,8 +647,9 @@ impl Engine {
         }
         if markdown.is_empty() {
             markdown = match region.kind {
-                "doc_title" => format!("# {text}"),
-                "paragraph_title" => format!("## {text}"),
+                kind @ ("doc_title" | "paragraph_title") => {
+                    crate::document::heading_markdown(kind, &text)
+                }
                 _ => text.clone(),
             };
         }
@@ -559,6 +676,22 @@ impl Engine {
         }
         Ok(Some(block))
     }
+}
+
+fn small_crop(image: &RgbImage, region: Region) -> (RgbImage, Quad) {
+    let (crop, bounds) = layout::crop(image, region);
+    let (w, h) = crop.dimensions();
+    if region.mode == Mode::Text
+        && region.quad.area() < image.width() as f32 * image.height() as f32
+        && w <= 400
+        && h <= 50
+    {
+        return (
+            imageops::resize(&crop, w * 4, h * 4, imageops::FilterType::Lanczos3),
+            bounds,
+        );
+    }
+    (crop, bounds)
 }
 
 fn uniform(img: &RgbImage) -> bool {

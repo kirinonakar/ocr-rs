@@ -157,7 +157,11 @@ impl Runs {
             _ => 15.,
         };
         // A highlight cannot change the size, so a script gets its own box.
-        let size = if self.script.is_some() { base * 0.68 } else { base };
+        let size = if self.script.is_some() {
+            base * 0.68
+        } else {
+            base
+        };
         let shift = match self.script {
             Some(true) => -base * 0.34,
             Some(false) => base * 0.14,
@@ -203,30 +207,42 @@ fn script(tag: &str) -> Option<Option<bool>> {
 
 /// Inline scripts for text the markdown parser never sees, usually a line that
 /// math split apart.
-fn scripted(text: &str, pal: Palette) -> Div {
+pub(super) fn scripted(text: &str, pal: Palette) -> Div {
     const SIZE: f32 = 15.;
     let pieces = ocr_rs::inline::pieces(text);
-    if pieces.len() < 2 {
+    if matches!(pieces.as_slice(), [] | [ocr_rs::inline::Piece::Text(_)]) {
         return label(text, SIZE, pal.ink).line_height(px(SIZE * 1.67));
     }
-    row().flex_wrap().gap(px(1.)).children(
-        pieces.into_iter().map(|piece| match piece {
-            ocr_rs::inline::Piece::Text(t) => {
-                label(t, SIZE, pal.ink).line_height(px(SIZE * 1.67))
+    row()
+        .flex_wrap()
+        .gap(px(1.))
+        .children(pieces.into_iter().map(|piece| {
+            match piece {
+                ocr_rs::inline::Piece::Ruby(base, reading) => col()
+                    .items_center()
+                    .child(label(reading, SIZE * 0.56, pal.ink).line_height(px(SIZE * 0.64)))
+                    .child(label(base, SIZE, pal.ink).line_height(px(SIZE * 1.03))),
+                ocr_rs::inline::Piece::Text(t) => {
+                    label(t, SIZE, pal.ink).line_height(px(SIZE * 1.67))
+                }
+                ocr_rs::inline::Piece::Sup(t) => label(t, SIZE * 0.68, pal.ink)
+                    .relative()
+                    .top(px(-SIZE * 0.34)),
+                ocr_rs::inline::Piece::Sub(t) => label(t, SIZE * 0.68, pal.ink)
+                    .relative()
+                    .top(px(SIZE * 0.14)),
             }
-            ocr_rs::inline::Piece::Sup(t) => label(t, SIZE * 0.68, pal.ink)
-                .relative()
-                .top(px(-SIZE * 0.34)),
-            ocr_rs::inline::Piece::Sub(t) => label(t, SIZE * 0.68, pal.ink)
-                .relative()
-                .top(px(SIZE * 0.14)),
-        }),
-    )
+        }))
 }
 
 /// Keep header levels, line breaks, emphasis, inline code and math. Tables
 /// are rendered from the original cells, including escaped pipes in labels.
 pub fn markdown(block: &Block, pal: Palette, width: f32) -> Div {
+    if ocr_rs::inline::has_ruby(&block.text) && !block.is_formula() && block.table.is_none() {
+        return col()
+            .w_full()
+            .children(block.text.lines().map(|line| scripted(line, pal)));
+    }
     if block.kind == "vertical_text" {
         return label(ocr_rs::inline::plain(&block.text), 16., pal.ink).line_height(px(26.));
     }

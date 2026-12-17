@@ -158,8 +158,9 @@ impl Block {
     }
     pub fn html_tag(&self) -> &'static str {
         match self.kind.as_str() {
-            "doc_title" => "h1",
-            "paragraph_title" => "h2",
+            "doc_title" | "paragraph_title" => {
+                ["h1", "h2", "h3", "h4", "h5", "h6"][heading_level(&self.kind, &self.text) - 1]
+            }
             "header" => "header",
             "footer" => "footer",
             "image" | "header_image" | "footer_image" | "chart" | "seal" => "figure",
@@ -213,13 +214,7 @@ impl Page {
     pub fn markdown(&self) -> String {
         self.blocks
             .iter()
-            .map(|b| {
-                if b.is_formula() || b.table.is_some() {
-                    b.markdown.clone()
-                } else {
-                    crate::math::markdown(&b.markdown)
-                }
-            })
+            .map(Block::render_markdown)
             .collect::<Vec<_>>()
             .join("\n\n")
     }
@@ -247,20 +242,269 @@ pub struct Document {
     pub pages: Vec<Page>,
 }
 
+pub(crate) fn heading_level(kind: &str, text: &str) -> usize {
+    use std::sync::LazyLock;
+    static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^([0-9]{1,3}(?:[.．][0-9]{1,3})+)[.．)]?\s+\S").unwrap()
+    });
+    static KOREAN: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^제\s*[0-9]+\s*([장절관조])").unwrap());
+    if kind == "doc_title" {
+        return 1;
+    }
+    let text = text.trim_start();
+    if let Some(c) = NUMBER.captures(text) {
+        return (2 + c[1].matches(['.', '．']).count()).min(6);
+    }
+    if let Some(c) = KOREAN.captures(text) {
+        return match &c[1] {
+            "절" => 3,
+            "관" => 4,
+            "조" => 5,
+            _ => 2,
+        };
+    }
+    2
+}
+
+pub(crate) fn heading_markdown(kind: &str, text: &str) -> String {
+    format!("{} {text}", "#".repeat(heading_level(kind, text)))
+}
+
+impl Block {
+    fn render_markdown(&self) -> String {
+        if self.is_formula() || self.table.is_some() {
+            self.markdown.clone()
+        } else {
+            crate::math::markdown(&self.markdown)
+        }
+    }
+    fn margin(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "header" | "footer" | "header_image" | "footer_image" | "number"
+        )
+    }
+}
+
+// Only join adjacent physical pages with matching edge tables and repeated headers.
+// Keep the source blocks intact for editing and all coordinate-based exports.
+fn continuation(prev: &Page, next: &Page) -> Option<usize> {
+    if prev.number.checked_add(1) != Some(next.number) {
+        return None;
+    }
+    let i = prev.blocks.iter().rposition(|b| !b.margin())?;
+    let j = next.blocks.iter().position(|b| !b.margin())?;
+    let a = &prev.blocks[i];
+    let b = &next.blocks[j];
+    let (ta, tb) = (a.table.as_ref()?, b.table.as_ref()?);
+    let [l, _, r, bottom] = a.quad.bounds();
+    let [x, top, y, _] = b.quad.bounds();
+    if a.kind != "table"
+        || b.kind != "table"
+        || ta.columns.len() < 3
+        || ta.columns.len() != tb.columns.len()
+        || ta.rows.len() < 3
+        || tb.rows.len() < 3
+        || bottom < prev.height as f32 * 0.78
+        || top > next.height as f32 * 0.22
+        || (l / prev.width as f32 - x / next.width as f32).abs() > 0.06
+        || (r / prev.width as f32 - y / next.width as f32).abs() > 0.06
+        || ta
+            .columns
+            .iter()
+            .zip(&tb.columns)
+            .any(|(a, b)| (a - b).abs() > 0.08)
+        || [ta, tb]
+            .iter()
+            .any(|t| t.cells.iter().any(|c| c.row == 0 && c.rowspan > 1))
+    {
+        return None;
+    }
+    let header = a.text.lines().next()?;
+    if header.split('\t').filter(|s| !s.trim().is_empty()).count() < 2
+        || b.text.lines().next()? != header
+    {
+        return None;
+    }
+    for block in [a, b] {
+        let table = block.table.as_ref()?;
+        let extra = if block.markdown.starts_with("<table>\n") {
+            if !block.markdown.ends_with("\n</table>") {
+                return None;
+            }
+            2
+        } else if block.markdown.starts_with('|') {
+            1
+        } else {
+            return None;
+        };
+        if block.text.lines().count() != table.rows.len() - 1
+            || block.markdown.lines().count() != table.rows.len() - 1 + extra
+        {
+            return None;
+        }
+    }
+    if a.markdown.lines().take(2).eq(b.markdown.lines().take(2)) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 impl Document {
     pub fn markdown(&self) -> String {
-        self.pages
-            .iter()
-            .map(Page::markdown)
-            .collect::<Vec<_>>()
-            .join("\n\n---\n\n")
+        self.render(true)
+    }
+    pub fn text(&self) -> String {
+        self.render(false)
     }
 
-    pub fn text(&self) -> String {
-        self.pages
-            .iter()
-            .map(Page::text)
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    fn render(&self, md: bool) -> String {
+        let mut chunks: Vec<String> = Vec::new();
+        let mut last_table = None;
+        for (n, page) in self.pages.iter().enumerate() {
+            let join = n
+                .checked_sub(1)
+                .and_then(|p| continuation(&self.pages[p], page));
+            if n > 0 && md && join.is_none() {
+                chunks.push("---".into());
+            }
+            let mut current = None;
+            for (i, block) in page.blocks.iter().enumerate() {
+                let value = if md {
+                    block.render_markdown()
+                } else {
+                    crate::inline::plain(&block.text)
+                };
+                if join == Some(i)
+                    && let Some(index) = last_table
+                {
+                    let prior: &mut String = &mut chunks[index];
+                    if md && value.starts_with("<table>\n") {
+                        prior.truncate(prior.len() - "</table>".len());
+                    } else {
+                        prior.push('\n');
+                    }
+                    let body = value
+                        .splitn(if md { 3 } else { 2 }, '\n')
+                        .last()
+                        .unwrap_or_default();
+                    prior.push_str(body);
+                    current = Some(index);
+                } else {
+                    if block.table.is_some() {
+                        current = Some(chunks.len());
+                    }
+                    chunks.push(value);
+                }
+            }
+            if page.blocks.is_empty() {
+                chunks.push(String::new());
+            }
+            last_table = current;
+        }
+        chunks.join("\n\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbered_headings() {
+        for (title, level) in [
+            ("제1장 서론", 2),
+            ("제 2 절 개요", 3),
+            ("1.2.3 결과", 4),
+            ("1.2.3.4.5.6 Subsection", 6),
+            ("2026.12.17 Report", 2),
+            ("Conclusion", 2),
+        ] {
+            assert_eq!(heading_level("paragraph_title", title), level);
+        }
+        assert_eq!(
+            heading_markdown("doc_title", "1.2 Example"),
+            "# 1.2 Example"
+        );
+    }
+
+    fn sample() -> Document {
+        let pages = (1..=3)
+            .map(|number| {
+                let block = Block {
+                    kind: "table".into(),
+                    quad: Quad::rect(10., 10., 80., 80.),
+                    layout_score: None,
+                    text: format!("Name\tValue\nItem\t{number}"),
+                    markdown: format!("| Name | Value |\n| --- | --- |\n| Item | {number} |"),
+                    table: Some(Table {
+                        columns: vec![0., 0.5, 1.],
+                        rows: vec![0., 0.5, 1.],
+                        cells: vec![],
+                    }),
+                    lines: vec![],
+                    bars: vec![],
+                };
+                Page {
+                    number,
+                    width: 100,
+                    height: 100,
+                    blocks: vec![block],
+                    warnings: vec![],
+                }
+            })
+            .collect();
+        Document {
+            pages,
+            source: PathBuf::new(),
+            source_sha256: String::new(),
+            total_pages: 3,
+            dpi: 100,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+        }
+    }
+    #[test]
+    fn joins_three_pages_and_keeps_source() {
+        let mut doc = sample();
+        assert_eq!(
+            doc.markdown(),
+            "| Name | Value |\n| --- | --- |\n| Item | 1 |\n| Item | 2 |\n| Item | 3 |"
+        );
+        assert_eq!(doc.text(), "Name\tValue\nItem\t1\nItem\t2\nItem\t3");
+        assert!(doc.pages[1].markdown().starts_with("| Name"));
+        let mut footer = doc.pages[0].blocks[0].clone();
+        footer.kind = "footer".into();
+        footer.table = None;
+        footer.markdown = "Footer".into();
+        doc.pages[0].blocks.push(footer);
+        assert!(doc.markdown().ends_with("| Item | 3 |\n\nFooter"));
+    }
+    #[test]
+    fn split_on_gap_or_different_geometry_or_header() {
+        let mut doc = sample();
+        doc.pages[1].number = 8;
+        assert_eq!(doc.markdown().matches("\n\n---\n\n").count(), 2);
+        doc.pages[1].number = 2;
+        doc.pages[1].blocks[0].quad = Quad::rect(10., 35., 80., 20.);
+        assert_eq!(doc.text().matches("Name").count(), 3);
+        doc.pages[1].blocks[0].quad = doc.pages[0].blocks[0].quad;
+        doc.pages[1].blocks[0].text = "Other\tValue\nItem\t2".into();
+        assert_eq!(doc.markdown().matches("Name").count(), 3);
+    }
+    #[test]
+    fn retains_html_table_body_spans() {
+        let mut doc = sample();
+        for page in &mut doc.pages {
+            page.blocks[0].markdown = format!(
+                "<table>\n<tr><td>Name</td><td>Value</td></tr>\n<tr><td colspan=\"2\">{}</td></tr>\n</table>",
+                page.number
+            );
+        }
+        let md = doc.markdown();
+        assert_eq!(md.matches("</table>").count(), 1);
+        assert_eq!(md.matches("colspan").count(), 3);
     }
 }

@@ -86,7 +86,7 @@ impl Glyphs {
         if !self
             .0
             .iter()
-            .any(|(_, c)| enclosed(*c) || matches!(c, '(' | '（' | '㈎'..='㈛'))
+            .any(|(_, c)| enclosed(*c) || matches!(c, '?' | '(' | '（' | '㈎'..='㈛'))
         {
             return;
         }
@@ -110,14 +110,33 @@ impl Glyphs {
                     .collect();
                 let has_symbol = glyphs.iter().any(|(_, c)| enclosed(*c));
                 let short_label = line.text.chars().count() <= 5 && glyphs.len() <= 6;
-                if !has_symbol && !short_label {
+                let question = glyphs.iter().any(|(_, c)| *c == '?') && line.text.contains('=');
+                let mixed = line.text.contains(r"\(") && line.text.chars().any(is_hangul);
+                if !has_symbol && !short_label && !question && !mixed {
                     continue;
                 }
                 glyphs.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
                 glyphs.dedup_by(|a, b| a == b);
                 let native: Vec<_> = glyphs.iter().map(|g| g.1).collect();
-                if short_label && korean_label(&native) {
+                if question && let Some(prompt) = native_question(&native) {
+                    line.text = prompt;
+                    let rect = glyphs
+                        .iter()
+                        .map(|g| g.0)
+                        .reduce(|a, b| a.union(b))
+                        .unwrap();
+                    line.quad = crate::Quad::rect(
+                        rect.x0 as f32,
+                        rect.y0 as f32,
+                        rect.width() as f32,
+                        rect.height() as f32,
+                    );
+                    changed = true;
+                } else if short_label && korean_label(&native) {
                     line.text = native.iter().collect();
+                    changed = true;
+                } else if mixed && let Some(corrected) = repair_hangul(&line.text, &native) {
+                    line.text = corrected;
                     changed = true;
                 } else if has_symbol && let Some(text) = restore_symbols(&line.text, &native) {
                     line.text = text;
@@ -129,6 +148,60 @@ impl Glyphs {
             }
         }
     }
+}
+
+fn is_hangul(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+// A short question and its score sometimes become a generated equation.
+// Only trust a complete, text-only PDF row with both punctuation marks.
+fn native_question(native: &[char]) -> Option<String> {
+    let row: String = native.iter().collect();
+    let (words, score) = row.split_once("?[")?;
+    let digits = score.strip_suffix("점]")?;
+    if !(1..=5).contains(&words.chars().count())
+        || !words.chars().all(is_hangul)
+        || !(1..=2).contains(&digits.len())
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{words}? [{score}"))
+}
+
+// Keep OCR math (often private-use glyphs in PDF), correcting a single
+// Korean substitution only when all other syllables are aligned.
+fn repair_hangul(text: &str, native: &[char]) -> Option<String> {
+    let mut syllables = native.iter().copied().filter(|&c| is_hangul(c));
+    let mut edits = 0;
+    let mut count = 0;
+    let mut out = String::new();
+    for c in text.chars() {
+        if is_hangul(c) {
+            count += 1;
+            let next = syllables.next()?;
+            edits += usize::from(next != c);
+            out.push(next);
+        } else {
+            out.push(c)
+        }
+    }
+    (count >= 6 && edits == 1 && syllables.next().is_none()).then_some(out)
+}
+
+#[test]
+fn recover_question_without_replacing_math() {
+    let chars = |s: &str| s.chars().collect::<Vec<_>>();
+    assert_eq!(
+        native_question(&chars("값은?[3점]")).as_deref(),
+        Some("값은? [3점]")
+    );
+    assert_eq!(native_question(&chars("x=값은?[3점]")), None);
+    assert_eq!(
+        repair_hangul(r"듣 실수 \(x\) 에 대하여", &chars("두실수x에대하여")).as_deref(),
+        Some(r"두 실수 \(x\) 에 대하여")
+    );
 }
 
 // Use only the actual PDF glyphs at a short section label. A number

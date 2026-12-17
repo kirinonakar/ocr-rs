@@ -111,7 +111,7 @@ fn handshake_list_status_and_allow_root() {
         bad["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("허용 폴더"),
+            .contains("Path is outside the allowed folders"),
         "{bad}"
     );
 }

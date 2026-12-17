@@ -82,10 +82,126 @@ fn key(text: &str) -> String {
         .collect()
 }
 
+// Small chart legends often repeat the larger headings elsewhere in an
+// infographic. Use a heading only if it occurs twice and is unambiguous.
+pub(super) fn repeated_headings(blocks: &mut [Block]) {
+    let mut headings = HashMap::<String, usize>::new();
+    for b in blocks.iter().filter(|b| b.kind.ends_with("_title")) {
+        *headings.entry(b.text.clone()).or_default() += 1;
+    }
+    for b in blocks {
+        if b.kind == "chart" {
+            for line in &mut b.lines {
+                let Some((name, unit)) = line.text.split_once(' ') else {
+                    continue;
+                };
+                if !b.text.lines().any(|r| {
+                    r.split_once('\t')
+                        .is_some_and(|(label, _)| label == line.text)
+                }) || name.chars().count() < 2
+                    || unit.chars().count() != 2
+                    || !unit.chars().all(|c| matches!(c, '가'..='힣'))
+                {
+                    continue;
+                }
+                let mut candidates = headings.iter().filter(|(title, n)| {
+                    **n >= 2
+                        && title.split_once(' ').is_some_and(|(prefix, suffix)| {
+                            prefix == name
+                                && suffix.chars().count() == 2
+                                && suffix.chars().all(|c| matches!(c, '가'..='힣'))
+                        })
+                });
+                if let Some((title, _)) = candidates.next()
+                    && candidates.next().is_none()
+                    && !headings.contains_key(&line.text)
+                {
+                    b.text = b
+                        .text
+                        .lines()
+                        .map(|row| match row.split_once('\t') {
+                            Some((label, value)) if label == line.text => {
+                                format!("{title}\t{value}")
+                            }
+                            _ => row.to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    b.markdown = b
+                        .markdown
+                        .replace(&format!("| {} |", line.text), &format!("| {title} |"));
+                    line.text = title.clone();
+                }
+            }
+        } else if b.kind == "text"
+            && b.lines.len() == 1
+            && let Some(body) = b.text.strip_prefix("• ")
+            && body.chars().count() >= 14
+        {
+            // Restore a single Han character in a verbatim repeated headline.
+            for title in headings
+                .keys()
+                .filter(|t| t.chars().count() == body.chars().count())
+            {
+                let mut diff = body.chars().zip(title.chars()).filter(|(a, b)| a != b);
+                if matches!(diff.next(), Some(('가'..='힣', '一'..='龥'))) && diff.next().is_none()
+                {
+                    b.lines[0].text = format!("• {title}");
+                    update_text(b);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// Layout can return both adjacent tables and a single region spanning
+// them. Keep the separate grids only if they account for every outer cell.
+fn combined_table(outer: &Block, blocks: &[Block]) -> bool {
+    if outer.kind != "table" || outer.table.is_none() || outer.lines.len() < 4 {
+        return false;
+    }
+    let area = outer.quad.area();
+    let mut parts = Vec::<&Block>::new();
+    let mut covered = 0.;
+    for inner in blocks {
+        if inner.kind != "table" || inner.table.is_none() || inner.lines.len() < 2 {
+            continue;
+        }
+        let size = inner.quad.area();
+        let overlap = outer.quad.overlap(inner.quad);
+        if size > area * 0.85
+            || overlap < size * 0.93
+            || parts
+                .iter()
+                .any(|p| p.quad.overlap(inner.quad) > 0.08 * size.min(p.quad.area()))
+        {
+            continue;
+        }
+        parts.push(inner);
+        covered += overlap;
+    }
+    if parts.len() < 2 || covered < area * 0.86 {
+        return false;
+    }
+    let contents: Vec<_> = parts.iter().map(|b| key(&b.text)).collect();
+    outer.lines.iter().all(|l| {
+        let cell = key(&l.text);
+        contents.iter().any(|s| s.contains(&cell))
+    })
+}
+
 /// Keep repeated words in different positions. For overlapping hypotheses,
 /// the structured element wins over its inner text, then the more specific
 /// classification wins over generic text.
 pub(super) fn clean_page(page: &mut Page) {
+    let redundant: Vec<_> = page
+        .blocks
+        .iter()
+        .map(|b| combined_table(b, &page.blocks))
+        .collect();
+    let mut flags = redundant.into_iter();
+    page.blocks.retain(|_| !flags.next().unwrap());
     let mut sequence = (0..page.blocks.len()).collect::<Vec<_>>();
     sequence.sort_by_key(|&i| match page.blocks[i].kind.as_str() {
         "table" | "chart" | "display_formula" => 0,
@@ -122,10 +238,12 @@ pub(super) fn clean_page(page: &mut Page) {
     }
     page.blocks
         .retain(|b| !b.lines.is_empty() && !b.text.trim().is_empty());
-    if let Some(first) = page.blocks.first_mut()
+    if page.number == 1
+        && let Some(first) = page.blocks.first_mut()
         && first.kind == "paragraph_title"
         && first.quad.bounds()[1] < page.height as f32 * 0.16
         && !first.text.starts_with(char::is_numeric)
+        && crate::document::heading_level(&first.kind, &first.text) == 2
     {
         first.kind = "doc_title".into();
         update_text(first);
@@ -135,8 +253,9 @@ pub(super) fn clean_page(page: &mut Page) {
 pub(crate) fn update_text(block: &mut Block) {
     block.text = structure::join_spots(&block.lines);
     block.markdown = match block.kind.as_str() {
-        "doc_title" => format!("# {}", block.text),
-        "paragraph_title" => format!("## {}", block.text),
+        kind @ ("doc_title" | "paragraph_title") => {
+            crate::document::heading_markdown(kind, &block.text)
+        }
         "display_formula" | "inline_formula" => format!("$$\n{}\n$$", block.text),
         _ => block.text.clone(),
     };
@@ -174,6 +293,20 @@ pub(super) fn uncovered(image: &RgbImage, regions: &[super::layout::Region]) -> 
             || ink * step * step > width as usize * height as usize / 2
         {
             return;
+        }
+        // A shadow at a receipt edge may cross the global dark threshold
+        // without having enough local contrast to contain printed glyphs.
+        if height < 12 && (left == 0 || right + 1 == w) {
+            let mut range = (u8::MAX, u8::MIN);
+            for y in start..=end {
+                for x in left..=right {
+                    let value = image.get_pixel(x, y)[1];
+                    range = (range.0.min(value), range.1.max(value));
+                }
+            }
+            if range.1 - range.0 < 40 {
+                return;
+            }
         }
         let pad = height as f32 * 0.12;
         out.push(
@@ -282,8 +415,9 @@ impl Block {
         }
         self.text = text.to_owned();
         self.markdown = match self.kind.as_str() {
-            "doc_title" => format!("# {text}"),
-            "paragraph_title" => format!("## {text}"),
+            kind @ ("doc_title" | "paragraph_title") => {
+                crate::document::heading_markdown(kind, text)
+            }
             "display_formula" | "inline_formula" => format!("$$\n{text}\n$$"),
             _ => text.to_owned(),
         };
@@ -293,6 +427,34 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_tables_win_only_when_complete() {
+        let table = |x, w, raw: &str| {
+            let quad = Quad::rect(x, 0., w, 80.);
+            let g = structure::grid(raw, quad, true).unwrap();
+            Block {
+                kind: "table".into(),
+                quad,
+                layout_score: None,
+                text: g.text,
+                markdown: g.markdown,
+                lines: g.lines,
+                table: g.table,
+                bars: vec![],
+            }
+        };
+        let parts = [
+            table(0., 100., "醤油|850円\n塩|850円"),
+            table(105., 95., "餃子|400円\n味玉|100円"),
+        ];
+        let outer = table(0., 200., "醤油|850 円|餃子|400 円\n塩|850円|味玉|100円");
+        assert!(combined_table(&outer, &parts));
+        assert!(!combined_table(&outer, &parts[..1]));
+        assert!(!combined_table(
+            &table(0., 200., "醤油|850円|追加|400円"),
+            &parts
+        ));
+    }
     #[test]
     fn table_uses_unequal_widths() {
         let img = RgbImage::from_fn(200, 80, |x, _| {

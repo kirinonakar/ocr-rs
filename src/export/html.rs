@@ -23,7 +23,7 @@ const CSS: &str = r#"<style>
 main{max-width:1450px;padding:12px 3vw;margin:auto}
 article{container-type:inline-size;width:100%;position:relative;overflow:hidden;background:#fff;margin:15px 0;box-shadow:0 2px 10px #111b301a}
 article>*{position:absolute;margin:0;line-height:1;padding:0;font-size:inherit}
-h1,h2{font-weight:700}header,footer,aside{color:#44546a}
+h1,h2,h3,h4,h5,h6{font-weight:700}header,footer,aside{color:#44546a}
 svg.line{position:absolute;display:block;overflow:visible;white-space:pre;user-select:text;fill:currentColor}
 text::selection{background:#2779f754}table{border-spacing:0;border-collapse:collapse;table-layout:fixed}
 th,td{position:relative;border:1px solid #566071;padding:0}th{font-weight:600}
@@ -89,7 +89,10 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
             let pos = placement(quad, frame);
             fit |= block.is_formula()
                 || block.lines.iter().any(|l| {
-                    l.text.contains("\\(") || l.text.contains("\\[") || l.text.contains('$')
+                    crate::inline::has_ruby(&l.text)
+                        || l.text.contains("\\(")
+                        || l.text.contains("\\[")
+                        || l.text.contains('$')
                 });
             // Merged text may still need a smaller size after real fonts load.
             fit |= merged.is_some();
@@ -204,9 +207,7 @@ fn merged_text(block: &Block) -> Option<String> {
         h > w * 1.7 && line.text.chars().count() > 1
     };
     let merged = block.kind == "vertical_text"
-        || (block.kind != "chart"
-            && block.lines.len() > 1
-            && block.lines.iter().all(vertical));
+        || (block.kind != "chart" && block.lines.len() > 1 && block.lines.iter().all(vertical));
     if !merged {
         return None;
     }
@@ -273,6 +274,21 @@ fn write_line(line: &Line, parent: Quad, vertical: bool, out: &mut impl Write) -
         return Ok(());
     }
     let pos = placement(quad, parent);
+    if crate::inline::has_ruby(&line.text) {
+        let upright = vertical && height > width * 1.7;
+        let mode = if upright {
+            "vertical-rl"
+        } else {
+            "horizontal-tb"
+        };
+        let size = if upright { width } else { height } * 0.62;
+        let content = crate::inline::html(&line.text);
+        writeln!(
+            out,
+            r#"<svg class="line" style="{pos}" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" class="equation" style="width:100%;height:100%;white-space:pre;font-size:{size}px"><span style="flex:none;writing-mode:{mode};line-height:1.55">{content}</span></div></foreignObject></svg>"#
+        )?;
+        return Ok(());
+    }
     let value = crate::inline::svg(&line.text);
     write!(
         out,

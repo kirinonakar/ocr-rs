@@ -106,6 +106,32 @@ fn pure_html_does_not_require_source_or_duplicate_text() -> Result<()> {
 }
 
 #[test]
+fn ruby_exports_keep_readings_out_of_plain_text() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("ruby.png");
+    RgbImage::from_pixel(640, 120, Rgb([255; 3])).save(&image)?;
+    let doc = recognized_with(
+        &image,
+        r"ちょっと\<ruby>寄\<rt>よ\</rt>\</ruby>り<ruby>道<rt>みち</rt></ruby>してるだけ",
+    )?;
+    for (format, name) in [
+        (Format::Html, "ruby.html"),
+        (Format::Md, "ruby.md"),
+        (Format::Txt, "ruby.txt"),
+    ] {
+        let path = dir.path().join(name);
+        save(&doc, format, &path, false, &Control::default())?;
+        let result = fs::read_to_string(path)?;
+        if name == "ruby.txt" {
+            assert_eq!(result.trim(), "ちょっと寄り道してるだけ 1");
+        } else {
+            assert!(result.contains("<ruby>寄<rt>よ</rt></ruby>り<ruby>道<rt>みち</rt></ruby>"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn scripts_render_in_markdown_positioned_html_and_text() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("scripts.png");

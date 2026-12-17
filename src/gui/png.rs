@@ -59,7 +59,14 @@ impl Canvas {
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = BI_RGB;
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let bitmap = CreateDIBSection(
+                dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
             if bitmap.is_null() || bits.is_null() {
                 DeleteDC(dc);
                 anyhow::bail!("CreateDIBSection failed");
@@ -455,7 +462,7 @@ fn render(
                 }
             }
         } else {
-            let bold = matches!(block.html_tag(), "h1" | "h2");
+            let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
             for line in &block.lines {
                 draw_line(&mut canvas, line, bold, !translated);
             }
@@ -475,13 +482,9 @@ pub fn write(
     control: &Control,
 ) -> Result<()> {
     let image = render(doc, number, family, background, control)?;
-    image.save(path).with_context(|| {
-        message!(
-            "저장 실패 · {}",
-            "Save failed · {}",
-            path.display()
-        )
-    })
+    image
+        .save(path)
+        .with_context(|| message!("저장 실패 · {}", "Save failed · {}", path.display()))
 }
 
 /// Save every recognized page as PNG inside one ZIP archive. The caller chooses
@@ -528,9 +531,8 @@ pub fn write_zip(
         }
         zip.finish()?;
     }
-    temp.persist(&target).with_context(|| {
-        message!("저장 실패 · {}", "Save failed · {}", target.display())
-    })?;
+    temp.persist(&target)
+        .with_context(|| message!("저장 실패 · {}", "Save failed · {}", target.display()))?;
     Ok(())
 }
 
@@ -559,6 +561,13 @@ pub fn write_pdf(
 
 fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
     let (w, h) = line.quad.dimensions();
+    let upright = vertical && h > w * 1.7;
+    if let Some(parts) = ocr_rs::inline::ruby_lines(line, upright) {
+        for part in parts {
+            draw_line(canvas, &part, bold, upright);
+        }
+        return;
+    }
     if vertical && h > w * 1.7 && line.text.chars().count() > 1 {
         for (_, c, q) in line.characters() {
             if c.is_whitespace() || c.is_control() {
@@ -585,7 +594,7 @@ fn draw_line(canvas: &mut Canvas, line: &Line, bold: bool, vertical: bool) {
         for piece in pieces {
             let width = (right - left) * chars(piece.text()) as f32 / total;
             let [y, end] = match piece {
-                ocr_rs::inline::Piece::Text(_) => [top, bottom],
+                ocr_rs::inline::Piece::Text(_) | ocr_rs::inline::Piece::Ruby(..) => [top, bottom],
                 ocr_rs::inline::Piece::Sup(_) => [top, top + script],
                 ocr_rs::inline::Piece::Sub(_) => [bottom - script, bottom],
             };

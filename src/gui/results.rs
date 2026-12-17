@@ -34,6 +34,9 @@ pub(super) fn result_body(pal: Palette, block: &Block) -> Div {
                         ocr_rs::math::runs(value, false)
                             .into_iter()
                             .map(|run| match run {
+                                ocr_rs::math::Run::Text(t) if ocr_rs::inline::has_ruby(t) => {
+                                    super::rich::scripted(t, pal)
+                                }
                                 ocr_rs::math::Run::Text(t) => label(t, 13., pal.ink),
                                 ocr_rs::math::Run::Math(t) => {
                                     super::rich::equation(t, 52., pal, false)
@@ -52,6 +55,14 @@ pub(super) fn result_body(pal: Palette, block: &Block) -> Div {
             }
             return grid;
         }
+    }
+    if ocr_rs::inline::has_ruby(&block.text) {
+        return col().w_full().children(
+            block
+                .text
+                .lines()
+                .map(|line| super::rich::scripted(line, pal)),
+        );
     }
     match block.kind.as_str() {
         "doc_title" | "paragraph_title" => label(&block.text, 17., pal.ink)

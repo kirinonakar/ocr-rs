@@ -152,9 +152,7 @@ pub(super) fn merged_vertical(block: &Block) -> Option<String> {
         h > w * 1.7 && line.text.chars().count() > 1
     };
     let merged = block.kind == "vertical_text"
-        || (block.kind != "chart"
-            && block.lines.len() > 1
-            && block.lines.iter().all(vertical));
+        || (block.kind != "chart" && block.lines.len() > 1 && block.lines.iter().all(vertical));
     if !merged {
         return None;
     }
@@ -188,6 +186,13 @@ pub(super) fn widened(block: &Block, frame: Quad) -> Quad {
 
 fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
     let (w, h) = line.quad.dimensions();
+    let upright = vertical && h > w * 1.7;
+    if let Some(parts) = ocr_rs::inline::ruby_lines(line, upright) {
+        for part in parts {
+            spans_for(&part, bold, upright, spans);
+        }
+        return;
+    }
     if vertical && h > w * 1.7 && line.text.chars().count() > 1 {
         for (_, c, q) in line.characters() {
             if !c.is_whitespace() && !c.is_control() {
@@ -219,7 +224,9 @@ fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
             for piece in pieces {
                 let width = (right - left) * chars(piece.text()) as f32 / total;
                 let [y, end] = match piece {
-                    ocr_rs::inline::Piece::Text(_) => [top, bottom],
+                    ocr_rs::inline::Piece::Text(_) | ocr_rs::inline::Piece::Ruby(..) => {
+                        [top, bottom]
+                    }
                     ocr_rs::inline::Piece::Sup(_) => [top, top + script],
                     ocr_rs::inline::Piece::Sub(_) => [bottom - script, bottom],
                 };
@@ -423,14 +430,7 @@ impl Workspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                    this.begin_resize(
-                                        index,
-                                        number,
-                                        handle,
-                                        quad,
-                                        e.position,
-                                        cx,
-                                    );
+                                    this.begin_resize(index, number, handle, quad, e.position, cx);
                                 }),
                             ),
                     );
@@ -480,7 +480,7 @@ impl Workspace {
                     }
                 }
             } else {
-                let bold = matches!(block.html_tag(), "h1" | "h2");
+                let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
                 for line in &block.lines {
                     if !math_line(&mut paper, line, block.is_formula(), sx, sy) {
                         spans_for(line, bold, !translated, &mut spans);

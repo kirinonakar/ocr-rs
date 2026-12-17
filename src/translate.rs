@@ -489,8 +489,9 @@ fn translate_region(
     }
     block.text = translated;
     block.markdown = match block.kind.as_str() {
-        "doc_title" => format!("# {}", block.text),
-        "paragraph_title" => format!("## {}", block.text),
+        kind @ ("doc_title" | "paragraph_title") => {
+            crate::document::heading_markdown(kind, &block.text)
+        }
         _ => block.text.clone(),
     };
     Ok(())

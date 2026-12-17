@@ -7,6 +7,7 @@ pub(crate) mod ffi;
 mod geometry;
 mod layout;
 mod order;
+mod rectify;
 pub(crate) mod refine;
 mod structure;
 pub use engine::Engine;

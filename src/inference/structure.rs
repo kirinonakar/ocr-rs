@@ -150,6 +150,106 @@ struct Cell<'a> {
     value: &'a str,
 }
 
+// A receipt may be encoded as one cell per column, losing entire prices.
+// Recover only when a header and repeated price/quantity/amount rows agree.
+pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
+    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    let start = labels.iter().position(|l| compact(&l.text) == "상품명")?;
+    let labels = &labels[start..];
+    let header = labels.get(..3)?;
+    if compact(&header[1].text) != "단가수량" || compact(&header[2].text) != "금액" {
+        return None;
+    }
+    let mut rows = Vec::<Vec<&Line>>::new();
+    let mut data = labels[3..].iter().collect::<Vec<_>>();
+    let y = |l: &Line| l.quad.point(0.5, 0.5)[1];
+    data.sort_by(|a, b| y(a).total_cmp(&y(b)));
+    for l in data {
+        if let Some(row) = rows.last_mut()
+            && y(l) - y(row[0]) < 0.5 * row[0].quad.dimensions().1.min(l.quad.dimensions().1)
+        {
+            row.push(l);
+        } else {
+            rows.push(vec![l]);
+        }
+    }
+    let mut items = 0;
+    let mut missing = false;
+    let mut source = String::from("상품명|단가|수량|금액");
+    for mut row in rows {
+        row.sort_by(|a, b| a.quad.bounds()[0].total_cmp(&b.quad.bounds()[0]));
+        let mut cells = [""; 4];
+        match row.as_slice() {
+            [a, b, c, d]
+                if b.text.contains(',')
+                    && c.text.parse::<u32>().is_ok()
+                    && d.text.contains(',') =>
+            {
+                items += 1;
+                missing |= text.matches(&b.text).count() < 2 && b.text == d.text;
+                cells = [&a.text, &b.text, &c.text, &d.text];
+            }
+            [a, b, c] => {
+                cells[0] = &a.text;
+                cells[1] = &b.text;
+                cells[3] = &c.text;
+            }
+            [a, b] => {
+                cells[0] = &a.text;
+                cells[3] = &b.text;
+            }
+            [a] => cells[0] = &a.text,
+            _ => return None,
+        }
+        if cells.iter().any(|s| s.contains(['|', '\n', '<'])) {
+            return None;
+        }
+        source.push('\n');
+        let row = cells.join("|");
+        if compact(cells[0]) == "합계"
+            && cells[3].starts_with('W')
+            && cells[3][1..].replace(',', "").parse::<u64>().is_ok()
+        {
+            source.push_str(&row.replace("|W", "|₩"));
+        } else {
+            source.push_str(&row);
+        }
+    }
+    if items < 2 || !missing {
+        return None;
+    }
+    grid(&source, bounds, true)
+}
+
+// Retain printed units when chart reconstruction drops them or invents
+// an axis. Require one left label and one right value on each measured row.
+pub(super) fn chart_values(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
+    if labels.len() < 4 || !labels.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut source = Vec::new();
+    let mut lost = 0;
+    for [a, b] in labels.as_chunks::<2>().0 {
+        let [x, y] = a.quad.point(0.5, 0.5);
+        let [u, v] = b.quad.point(0.5, 0.5);
+        if x >= u
+            || (y - v).abs() > a.quad.dimensions().1 * 0.5
+            || !b.text.starts_with(|c: char| c.is_ascii_digit())
+            || !b.text.chars().any(|c| matches!(c, '가'..='힣'))
+            || a.text.contains(['|', '<', '\n'])
+            || b.text.contains(['|', '<', '\n'])
+        {
+            return None;
+        }
+        lost += usize::from(!text.contains(&b.text));
+        source.push(format!("{}|{}", a.text, b.text));
+    }
+    if lost < 2 {
+        return None;
+    }
+    grid(&source.join("\n"), bounds, false)
+}
+
 fn escape_html(text: &str) -> String {
     crate::inline::html(text)
 }
@@ -305,6 +405,27 @@ pub(super) fn grid(raw: &str, bounds: Quad, table: bool) -> Option<Grid> {
 mod tests {
     use super::*;
     const BOUNDS: Quad = Quad([[10., 10.], [210., 10.], [210., 110.], [10., 110.]]);
+    #[test]
+    fn recover_prices_from_spotted_rows() {
+        let labels = grid(
+            "상품명|단가 수량|금액\nA|20,000|1|20,000\nB|18,000|1|18,000\n합계|W38,000",
+            BOUNDS,
+            true,
+        )
+        .unwrap()
+        .lines;
+        let recovered = receipt(&labels, BOUNDS, "20,000 1,000 20,000 18,000").unwrap();
+        assert!(recovered.text.contains("B\t18,000\t1\t18,000"));
+        assert!(recovered.text.contains("₩38,000"));
+        assert!(receipt(&labels, BOUNDS, &recovered.text).is_none());
+        let labels = grid("A|12억 달러\nB|13억 달러", BOUNDS, true)
+            .unwrap()
+            .lines;
+        assert_eq!(
+            chart_values(&labels, BOUNDS, "kg").unwrap().text,
+            "A\t12억 달러\nB\t13억 달러"
+        );
+    }
     #[test]
     fn restore_spaces_only_if_characters_match() {
         let mut lines = estimate_lines("1.매출현황\n서울과부산", BOUNDS);

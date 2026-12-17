@@ -14,33 +14,105 @@ pub enum Piece<'a> {
     Text(&'a str),
     Sup(&'a str),
     Sub(&'a str),
+    Ruby(&'a str, &'a str),
 }
 
 impl<'a> Piece<'a> {
     pub fn text(self) -> &'a str {
         match self {
-            Self::Text(t) | Self::Sup(t) | Self::Sub(t) => t,
+            Self::Text(t) | Self::Sup(t) | Self::Sub(t) | Self::Ruby(t, _) => t,
         }
     }
 }
 
 /// Tags arrive raw or HTML-escaped depending on how the model quoted the line.
 /// Both spellings mean the same subscript or superscript.
-static TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<(/?)(sup|sub)\s*>|&lt;(/?)(sup|sub)\s*&gt;").unwrap()
+static TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<(/?)(sup|sub)\s*>|&lt;(/?)(sup|sub)\s*&gt;").unwrap());
+
+static RUBY: LazyLock<Regex> = LazyLock::new(|| {
+    // The recognizer can return literal, Markdown-escaped or entity-encoded tags.
+    let tag = |name: &str| format!(r"(?:\\?<|&lt;){name}\s*(?:>|&gt;)");
+    let rp = format!(r"(?:{}[^<\n]*?{})?", tag("rp"), tag("/rp"));
+    Regex::new(&format!(
+        r"(?i){}(?:{})?([^<\n]+?)(?:{})?{rp}{}([^<\n]+?){}{rp}{}",
+        tag("ruby"),
+        tag("rb"),
+        tag("/rb"),
+        tag("rt"),
+        tag("/rt"),
+        tag("/ruby")
+    ))
+    .unwrap()
 });
 
-/// Split a line into plain text and script runs. Stray or unclosed tags are
-/// dropped instead of leaking into the output, and empty runs are omitted.
+pub fn has_ruby(s: &str) -> bool {
+    RUBY.is_match(s)
+}
+
+/// Place readings above horizontal text or to the right of vertical text.
+/// The annotation shares its base's advance, so following text stays aligned.
+pub fn ruby_lines(line: &crate::Line, vertical: bool) -> Option<Vec<crate::Line>> {
+    use crate::Quad;
+    if !has_ruby(&line.text) {
+        return None;
+    }
+    let pieces = pieces(&line.text);
+    let total = pieces
+        .iter()
+        .map(|p| p.text().chars().count())
+        .sum::<usize>() as f32;
+    let mut out = Vec::new();
+    let mut pos = 0.;
+    for piece in pieces {
+        let size = piece.text().chars().count() as f32 / total;
+        let mut emit = |text: &str, reading: bool| {
+            let (offset, extent) = if reading { (0., 0.35) } else { (0.35, 0.65) };
+            let quad = if vertical {
+                Quad::rect(1. - offset - extent, pos, extent, size)
+            } else {
+                Quad::rect(pos, offset, size, extent)
+            };
+            out.push(crate::Line {
+                text: text.into(),
+                quad: line.quad.map(quad),
+                estimated: true,
+            });
+        };
+        emit(piece.text(), false);
+        if let Piece::Ruby(_, reading) = piece {
+            emit(reading, true);
+        }
+        pos += size;
+    }
+    Some(out)
+}
+
+/// Split a line into plain text, scripts and ruby runs.
 pub fn pieces(s: &str) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
+    let mut start = 0;
+    for caps in RUBY.captures_iter(s) {
+        let whole = caps.get(0).unwrap();
+        scripts(&s[start..whole.start()], &mut out);
+        out.push(Piece::Ruby(
+            caps.get(1).unwrap().as_str(),
+            caps.get(2).unwrap().as_str(),
+        ));
+        start = whole.end();
+    }
+    scripts(&s[start..], &mut out);
+    out
+}
+
+fn scripts<'a>(s: &'a str, out: &mut Vec<Piece<'a>>) {
     let mut plain = 0;
     let mut content = 0;
     let mut open = None::<bool>;
     for tag in TAG.captures_iter(s) {
         let m = tag.get(0).unwrap();
-        let closing = tag.get(1).is_some_and(|g| !g.is_empty())
-            || tag.get(3).is_some_and(|g| !g.is_empty());
+        let closing =
+            tag.get(1).is_some_and(|g| !g.is_empty()) || tag.get(3).is_some_and(|g| !g.is_empty());
         let sup = tag
             .get(2)
             .or_else(|| tag.get(4))
@@ -78,7 +150,6 @@ pub fn pieces(s: &str) -> Vec<Piece<'_>> {
             None => Piece::Text(&s[plain..]),
         });
     }
-    out
 }
 
 /// Escape text for HTML without losing script tags.
@@ -98,6 +169,9 @@ pub fn html(s: &str) -> String {
     pieces(s)
         .into_iter()
         .map(|piece| match piece {
+            Piece::Ruby(base, reading) => {
+                format!("<ruby>{}<rt>{}</rt></ruby>", escape(base), escape(reading))
+            }
             Piece::Text(t) => escape(t),
             Piece::Sup(t) => format!("<sup>{}</sup>", escape(t)),
             Piece::Sub(t) => format!("<sub>{}</sub>", escape(t)),
@@ -110,6 +184,9 @@ pub fn markdown(s: &str) -> String {
     pieces(s)
         .into_iter()
         .map(|piece| match piece {
+            Piece::Ruby(base, reading) => {
+                format!("<ruby>{}<rt>{}</rt></ruby>", escape(base), escape(reading))
+            }
             Piece::Text(t) => t.to_owned(),
             Piece::Sup(t) => format!("<sup>{t}</sup>"),
             Piece::Sub(t) => format!("<sub>{t}</sub>"),
@@ -124,6 +201,7 @@ pub fn svg(s: &str) -> String {
         .into_iter()
         .map(|piece| match piece {
             Piece::Text(t) => escape(t),
+            Piece::Ruby(base, _) => escape(base),
             Piece::Sup(t) => format!(
                 r#"<tspan dy="-0.38em" font-size="0.72em">{}</tspan>"#,
                 escape(t)
@@ -186,6 +264,38 @@ pub fn fit_size(text: &str, width: f32, height: f32, line_height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ruby_preserves_readings_and_plain_base() {
+        let sample = r"ちょっと\<ruby>寄\<rt>よ\</rt>\</ruby>り<ruby>道<rt>みち</rt></ruby>してるだけ・・・・・・";
+        assert_eq!(plain(sample), "ちょっと寄り道してるだけ・・・・・・");
+        assert_eq!(html(sample), markdown(sample));
+        assert!(html(sample).contains("<ruby>寄<rt>よ</rt></ruby>"));
+        assert_eq!(
+            pieces("&lt;ruby&gt;道&lt;rt&gt;みち&lt;/rt&gt;&lt;/ruby&gt;"),
+            [Piece::Ruby("道", "みち")]
+        );
+        assert_eq!(
+            pieces("<ruby><rb>寄</rb><rp>(</rp><rt>よ</rt><rp>)</rp></ruby>"),
+            [Piece::Ruby("寄", "よ")]
+        );
+    }
+
+    #[test]
+    fn ruby_stays_with_base_in_both_orientations() {
+        let line = crate::Line {
+            text: "<ruby>道<rt>みち</rt></ruby>へ".into(),
+            quad: crate::Quad::rect(0., 0., 100., 100.),
+            estimated: false,
+        };
+        let horizontal = ruby_lines(&line, false).unwrap();
+        assert_eq!(horizontal[1].text, "みち");
+        assert_eq!(horizontal[1].quad.bounds(), [0., 0., 50., 35.]);
+        assert_eq!(horizontal[2].quad.bounds()[0], 50.);
+        let vertical = ruby_lines(&line, true).unwrap();
+        assert_eq!(vertical[1].quad.bounds(), [65., 0., 100., 50.]);
+        assert_eq!(vertical[2].quad.bounds()[1], 50.);
+    }
 
     #[test]
     fn fitted_size_stays_inside_the_box() {
