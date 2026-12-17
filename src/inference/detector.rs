@@ -41,7 +41,7 @@ impl Detector {
             }
             *q = q.clamp(width as f32, height as f32);
         }
-        if std::env::var_os("OCR_RS_TRACE").is_some() {
+        if super::trace() {
             eprintln!("PP-OCRv6: {} detections", boxes.len());
         }
         Ok(boxes)

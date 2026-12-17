@@ -137,7 +137,7 @@ impl Layout {
         let (_, rel) = outputs[3].try_extract_tensor::<f32>()?;
         let (_, next) = outputs[4].try_extract_tensor::<f32>()?;
         let (shape, warp) = outputs[5].try_extract_tensor::<f32>()?;
-        if std::env::var_os("OCR_RS_TRACE").is_some() {
+        if super::trace() {
             eprintln!("warp {shape:?} {:?}", warp.get(..5));
         }
         let params = <[f32; 5]>::try_from(warp).context("Invalid V4 warp parameters")?;
@@ -186,7 +186,7 @@ impl Layout {
                 query: q as usize,
             });
         }
-        if std::env::var_os("OCR_RS_TRACE").is_some() {
+        if super::trace() {
             eprintln!("V4 · {w}×{h} · {candidates:?}");
         }
         // One detection per query. Exclude redundant image/page boxes, and

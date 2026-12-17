@@ -526,7 +526,7 @@ impl Engine {
                 if let Some(w) = output.warning {
                     warnings.push(format!("{} · {w}", region.kind));
                 }
-                if std::env::var_os("OCR_RS_TRACE").is_some() {
+                if super::trace() {
                     eprintln!("{mode:?} · {}", output.text);
                 }
                 Ok(output.text)

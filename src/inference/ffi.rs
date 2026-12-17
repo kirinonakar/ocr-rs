@@ -260,7 +260,7 @@ impl Api {
         };
         // SAFETY: callbacks and loaded modules all have process lifetime.
         unsafe {
-            if std::env::var_os("OCR_RS_TRACE").is_none() {
+            if !super::trace() {
                 (self.llama_log_set)(silent, ptr::null_mut());
                 (self.mtmd_helper_log_set)(silent, ptr::null_mut());
             }

@@ -7,7 +7,6 @@ use ocr_rs::{
     Assets, Control, Document, Format,
     batch::{self, Settings},
     inference::{Device, Mode},
-    source::supported,
     translate::{Session, Target},
 };
 use rmcp::{
@@ -19,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    sync::{
+        LazyLock,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -116,11 +118,11 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        Ok(ListToolsResult::with_all_items(tools().to_vec()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|t| t.name == name)
+        tools().iter().find(|t| t.name == name).cloned()
     }
 
     async fn call_tool(
@@ -170,7 +172,12 @@ impl ServerHandler for Server {
     }
 }
 
-fn tools() -> Vec<Tool> {
+fn tools() -> &'static [Tool] {
+    static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(build_tools);
+    TOOLS.as_slice()
+}
+
+fn build_tools() -> Vec<Tool> {
     fn tool(
         name: &'static str,
         desc: impl Into<std::borrow::Cow<'static, str>>,
@@ -578,14 +585,9 @@ impl Worker {
                 break;
             }
             control.status(format!("{}/{} · {}", i + 1, jobs.len(), job.path.display()));
-            let mut run = || {
-                ensure!(
-                    supported(&job.path) || batch::archive(&job.path),
-                    "Unsupported file type"
-                );
-                job.run_recovering(engine, &options, self.translation.as_mut(), control, |_| {})
-            };
-            match run() {
+            let result =
+                job.run_recovering(engine, &options, self.translation.as_mut(), control, |_| {});
+            match result {
                 Ok(outcome) => {
                     let item = budget.file_result(&outcome, include_text, args.include_boxes)?;
                     failures += usize::from(outcome.partial() || item.get("error").is_some());

@@ -83,7 +83,7 @@ fn key(text: &str) -> String {
 }
 
 pub(crate) fn trace_correction(rule: &str, quad: Quad) {
-    if std::env::var_os("OCR_RS_TRACE").is_some() {
+    if super::trace() {
         eprintln!("postprocess · {rule} · {:?}", quad.bounds());
     }
 }

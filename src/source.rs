@@ -269,12 +269,40 @@ fn open_pdf(bytes: Vec<u8>, path: &Path) -> Result<Pdf> {
     }
 }
 
+/// Members loaded into memory as pages. These bounds stop a crafted archive
+/// from exhausting memory before any page is rendered.
+pub(crate) const ARCHIVE_MAX_MEMBERS: usize = 1_000;
+pub(crate) const ARCHIVE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub(crate) fn check_archive_limits(path: &Path, members: usize, bytes: u64) -> Result<()> {
+    ensure!(
+        members <= ARCHIVE_MAX_MEMBERS,
+        message!(
+            "압축 파일 항목이 너무 많습니다 · {} (최대 {}개)",
+            "Archive has too many members · {} (maximum {})",
+            path.display(),
+            ARCHIVE_MAX_MEMBERS
+        )
+    );
+    ensure!(
+        bytes <= ARCHIVE_MAX_BYTES,
+        message!(
+            "압축 파일 내용이 너무 큽니다 · {} (최대 {} MiB)",
+            "Archive contents exceed the size limit · {} (maximum {} MiB)",
+            path.display(),
+            ARCHIVE_MAX_BYTES / (1024 * 1024)
+        )
+    );
+    Ok(())
+}
+
 /// Read every supported archive member as a page source in natural name order.
 fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     let mut members = Vec::new();
+    let mut total = 0u64;
     for i in 0..zip.len() {
-        let mut member = zip.by_index(i)?;
+        let member = zip.by_index(i)?;
         if !member.is_file() {
             continue;
         }
@@ -284,14 +312,25 @@ fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
         if ignored_member(&relative) || !supported(&relative) {
             continue;
         }
+        check_archive_limits(
+            archive,
+            members.len() + 1,
+            total.saturating_add(member.size()),
+        )?;
+        let remaining = ARCHIVE_MAX_BYTES - total;
         let mut data = Vec::new();
-        member.read_to_end(&mut data).with_context(|| {
-            message!(
-                "압축 해제 실패 · {}",
-                "Cannot extract · {}",
-                relative.display()
-            )
-        })?;
+        member
+            .take(remaining + 1)
+            .read_to_end(&mut data)
+            .with_context(|| {
+                message!(
+                    "압축 해제 실패 · {}",
+                    "Cannot extract · {}",
+                    relative.display()
+                )
+            })?;
+        total += data.len() as u64;
+        check_archive_limits(archive, members.len() + 1, total)?;
         let content = parse(&relative, data, archive).with_context(|| {
             message!(
                 "압축 파일 항목 열기 실패 · {}",
@@ -700,5 +739,39 @@ mod tests {
             names,
             ["1.png", "2.png", "10.png", "a2.png", "a10.png", "b.png"]
         );
+    }
+
+    #[test]
+    fn archive_limits_reject_excess_members_and_bytes() {
+        let path = Path::new("bundle.zip");
+        assert!(check_archive_limits(path, ARCHIVE_MAX_MEMBERS, ARCHIVE_MAX_BYTES).is_ok());
+        assert!(check_archive_limits(path, ARCHIVE_MAX_MEMBERS + 1, 0).is_err());
+        assert!(check_archive_limits(path, 1, ARCHIVE_MAX_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn archive_members_are_limited_while_reading() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("many.zip");
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, Rgb([0, 0, 0])))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..=ARCHIVE_MAX_MEMBERS {
+            let name = format!("{i}.png");
+            writer.start_file(name.as_str(), options).unwrap();
+            writer.write_all(&png).unwrap();
+        }
+        writer.finish().unwrap();
+        let error = match Source::open(&archive) {
+            Ok(_) => panic!("archive with too many members was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("many.zip"), "{error}");
     }
 }

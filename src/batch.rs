@@ -438,6 +438,8 @@ fn check_archive(path: &Path) -> Result<()> {
             path.display()
         )
     })?;
+    let mut members = 0usize;
+    let mut bytes = 0u64;
     for i in 0..zip.len() {
         let member = zip.by_index(i)?;
         let Some(relative) = member.enclosed_name().filter(|_| member.is_file()) else {
@@ -446,13 +448,18 @@ fn check_archive(path: &Path) -> Result<()> {
         if source::ignored_member(&relative) || !source::supported(&relative) {
             continue;
         }
-        return Ok(());
+        members += 1;
+        bytes = bytes.saturating_add(member.size());
+        source::check_archive_limits(path, members, bytes)?;
     }
-    bail!(message!(
-        "압축 파일에 PDF 또는 이미지가 없습니다 · {}",
-        "The archive contains no PDFs or images · {}",
-        path.display()
-    ))
+    if members == 0 {
+        bail!(message!(
+            "압축 파일에 PDF 또는 이미지가 없습니다 · {}",
+            "The archive contains no PDFs or images · {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
@@ -489,8 +496,18 @@ pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
             if seen.insert(key(&input)) {
                 files.push(input);
             }
-        } else if seen.insert(key(&input)) {
-            files.push(input);
+        } else {
+            ensure!(
+                source::supported(&input),
+                message!(
+                    "지원하지 않는 파일 형식 · {}",
+                    "Unsupported file type · {}",
+                    input.display()
+                )
+            );
+            if seen.insert(key(&input)) {
+                files.push(input);
+            }
         }
     }
     ensure!(
@@ -940,5 +957,32 @@ mod tests {
         writer.write_all(b"text").unwrap();
         writer.finish().unwrap();
         assert!(collect(&[archive], false).is_err());
+    }
+
+    #[test]
+    fn explicit_unsupported_file_is_rejected_with_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes.txt");
+        std::fs::write(&notes, b"text").unwrap();
+        let error = collect(&[notes], false).unwrap_err().to_string();
+        assert!(error.contains("notes.txt"), "{error}");
+    }
+
+    #[test]
+    fn archive_member_count_is_bounded() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("many.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..=crate::source::ARCHIVE_MAX_MEMBERS {
+            let name = format!("{i}.png");
+            writer.start_file(name.as_str(), options).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+        let error = collect(&[archive], false).unwrap_err().to_string();
+        assert!(error.contains("many.zip"), "{error}");
     }
 }
