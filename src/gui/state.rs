@@ -29,7 +29,7 @@ pub const LANGUAGES: [&str; 9] = [
     "Korean",
     "English",
     "Japanese",
-    "Chinese",
+    "Simplified Chinese",
     "Traditional Chinese",
     "Spanish",
     "French",
