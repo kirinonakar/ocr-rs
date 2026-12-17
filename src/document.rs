@@ -273,6 +273,9 @@ pub struct Page {
     pub width: u32,
     pub height: u32,
     pub blocks: Vec<Block>,
+    /// Existing text was excluded from recognition and must survive PDF export.
+    #[serde(skip)]
+    pub preserve_pdf_text: bool,
     pub warnings: Vec<String>,
 }
 
@@ -517,6 +520,7 @@ mod tests {
                     width: 100,
                     height: 100,
                     blocks: vec![block],
+                    preserve_pdf_text: false,
                     warnings: vec![],
                 }
             })

@@ -108,6 +108,7 @@ impl Engine {
             width,
             height,
             blocks: Vec::new(),
+            preserve_pdf_text: false,
             warnings: Vec::new(),
         };
         if uniform(image) {

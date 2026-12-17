@@ -1631,6 +1631,7 @@ mod tests {
                 width: 400,
                 height: 300,
                 blocks: vec![],
+                preserve_pdf_text: false,
                 warnings: vec![],
             }],
         }

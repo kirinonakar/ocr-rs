@@ -27,7 +27,7 @@ pub struct Ocr {
     /// PDF rendering resolution
     #[arg(long, default_value_t=DEFAULT_DPI,value_parser=clap::value_parser!(u32).range(72..=600))]
     dpi: u32,
-    /// Exclude existing visible PDF text from OCR
+    /// Exclude existing PDF text (including invisible OCR layers) from OCR
     #[arg(long)]
     skip_pdf_text: bool,
     /// Page selection, e.g. 1,3-5,8-

@@ -5,9 +5,9 @@ use ocr_rs::locale::tr;
 use ocr_rs::message;
 use ocr_rs::{
     Assets, Control, Document, Format, Page, Quad, Source,
-    batch::{self, Settings},
+    batch::{self, RecoveringEngine, Settings},
     export,
-    inference::{Device, Engine, Mode},
+    inference::{Device, Mode},
     translate::Session,
 };
 use std::{
@@ -126,7 +126,7 @@ impl Input {
 
     fn original(
         self,
-        engine: Option<&mut Engine>,
+        engine: Option<&mut RecoveringEngine>,
         settings: &Settings,
         control: &Control,
         events: &UnboundedSender<Event>,
@@ -138,8 +138,6 @@ impl Input {
             return Ok((**doc).clone());
         }
         let native = engine.context(tr("모델 준비 실패", "Model not ready"))?;
-        native.set_mode(settings.mode)?;
-        native.set_use_layout_deform(settings.use_layout_deform);
         let source = Source::open(&self.path)?;
         let previous = self.cached.filter(|d| {
             d.translated.is_none()
@@ -148,34 +146,63 @@ impl Input {
         });
         let done = previous.as_ref().map_or(0, |d| d.pages.len());
         let dpi = previous.as_ref().map_or(settings.dpi, |d| d.dpi);
-        let backend = native.backend().to_owned();
-        let mut tail = native.run_filtered(
-            &source,
+        let backend =
+            native.with_engine(settings, control, |model| Ok(model.backend().to_owned()))?;
+        let mut tail = Document {
+            source: source.path.clone(),
+            source_sha256: source.fingerprint().into(),
+            total_pages: source.count(),
             dpi,
-            settings.skip_pdf_text,
-            Some(&format!("{}-", done + 1)),
-            control,
-            |p| {
-                let _ = events.send(Event::Page(
-                    index,
-                    Document {
-                        source: source.path.clone(),
-                        source_sha256: source.fingerprint().into(),
-                        total_pages: source.count(),
-                        dpi,
-                        model: "PaddleOCR-VL-1.8",
-                        backend: backend.clone(),
-                        translated: None,
-                        pages: vec![p.clone()],
-                    },
-                ));
-            },
-        )?;
-        if let Some(prev) = previous {
-            tail.pages.splice(0..0, prev.pages.iter().cloned());
+            model: "PaddleOCR-VL-1.8",
+            backend,
+            translated: None,
+            pages: Vec::new(),
+        };
+        let mut pages = previous.map_or_else(Vec::new, |d| d.pages.clone());
+        for number in done + 1..=source.count() {
+            let page = recover_page(number, control, |dimensions| {
+                source.recognize_page(number, dpi, settings.skip_pdf_text, control, |image| {
+                    *dimensions = image.dimensions();
+                    native.with_engine(settings, control, |model| {
+                        model.recognize(image, number, control)
+                    })
+                })
+            })?;
+            let _ = events.send(Event::Page(
+                index,
+                Document {
+                    pages: vec![page.clone()],
+                    ..tail.clone()
+                },
+            ));
+            pages.push(page);
         }
+        control.check()?;
+        tail.pages = pages;
         Ok(tail)
     }
+}
+
+fn recover_page(
+    number: usize,
+    control: &Control,
+    run: impl FnOnce(&mut (u32, u32)) -> Result<Page>,
+) -> Result<Page> {
+    control.check()?;
+    let mut dimensions = (1, 1);
+    let result = batch::protect(|| run(&mut dimensions));
+    control.check()?;
+    Ok(result.unwrap_or_else(|error| Page {
+        number,
+        width: dimensions.0,
+        height: dimensions.1,
+        blocks: Vec::new(),
+        preserve_pdf_text: true,
+        warnings: vec![message!(
+            "{number}쪽 건너뜀 · {error:#}",
+            "Skipped page {number} · {error:#}"
+        )],
+    }))
 }
 
 pub enum Work {
@@ -285,10 +312,16 @@ impl ModelWorker {
                                 if !assets.ready() {
                                     return Ok(None);
                                 }
+                                let settings = Settings {
+                                    device,
+                                    ..Settings::default()
+                                };
                                 let mut loaded =
-                                    Engine::new(&assets, device, Mode::Auto, 4096, &control)?;
-                                loaded.warm_up(&control)?;
-                                let name = loaded.backend().to_owned();
+                                    RecoveringEngine::load(&assets, &settings, &control)?;
+                                let name = loaded.with_engine(&settings, &control, |model| {
+                                    model.warm_up(&control)?;
+                                    Ok(model.backend().to_owned())
+                                })?;
                                 engine = Some(loaded);
                                 Ok(Some(name))
                             });
@@ -386,7 +419,7 @@ fn protect<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
 impl Work {
     fn run(
         self,
-        mut engine: Option<&mut Engine>,
+        mut engine: Option<&mut RecoveringEngine>,
         assets: Option<&Assets>,
         translation: &mut Option<Session>,
         control: &Control,
@@ -424,10 +457,21 @@ impl Work {
                 ))
             }
             Work::Discover(paths) => {
-                let files = batch::collect(&paths, true)?;
+                let mut skipped = 0;
+                let mut first = String::new();
+                let files = batch::collect_with_warnings(&paths, true, |warning| {
+                    skipped += 1;
+                    if skipped == 1 {
+                        first = warning;
+                    }
+                })?;
                 control.check()?;
                 let _ = events.send(Event::Files(files));
-                Ok(tr("문서를 불러왔습니다", "Documents loaded").to_owned())
+                let mut summary = tr("문서를 불러왔습니다", "Documents loaded").to_owned();
+                if skipped > 0 {
+                    summary.push_str(&format!("{} · {first}", warning_note(skipped)));
+                }
+                Ok(summary)
             }
             Work::Install(assets) => {
                 assets.install(control)?;
@@ -480,15 +524,16 @@ impl Work {
                     .as_ref()
                     .and_then(|d| d.pages.get(number - 1))
                     .cloned();
-                engine.set_use_layout_deform(settings.use_layout_deform);
-                let mut page = engine.correct_with_source(
-                    &doc,
-                    number,
-                    selection,
-                    mode,
-                    control,
-                    source_page.as_mut(),
-                )?;
+                let mut page = engine.with_engine(&settings, control, |engine| {
+                    engine.correct_with_source(
+                        &doc,
+                        number,
+                        selection,
+                        mode,
+                        control,
+                        source_page.as_mut(),
+                    )
+                })?;
                 // Correct the displayed version. One correction must not mark
                 // a pending, untranslated document as entirely translated.
                 if let Some(target) = &doc.translated {
@@ -516,8 +561,6 @@ impl Work {
                 settings,
             } => {
                 let engine = engine.context(tr("모델 준비 실패", "Model not ready"))?;
-                engine.set_mode(settings.mode)?;
-                engine.set_use_layout_deform(settings.use_layout_deform);
                 let source = Source::open(&doc.source)?;
                 if source.fingerprint() != doc.source_sha256 || source.count() != doc.total_pages {
                     anyhow::bail!(tr(
@@ -525,14 +568,16 @@ impl Work {
                         "The original file changed, so this page cannot be re-recognized"
                     ));
                 }
-                let result = engine.run_filtered(
-                    &source,
-                    doc.dpi,
-                    settings.skip_pdf_text,
-                    Some(&number.to_string()),
-                    control,
-                    |_| {},
-                )?;
+                let result = engine.with_engine(&settings, control, |engine| {
+                    engine.run_filtered(
+                        &source,
+                        doc.dpi,
+                        settings.skip_pdf_text,
+                        Some(&number.to_string()),
+                        control,
+                        |_| {},
+                    )
+                })?;
                 control.check()?;
                 let mut page = result
                     .pages
@@ -668,6 +713,45 @@ fn warning_note(warnings: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_pages_keep_positions_and_cancellation_stops_recovery() {
+        let control = Control::default();
+        let pages = (1..=3)
+            .map(|n| {
+                recover_page(n, &control, |size| {
+                    *size = (640, 480);
+                    if n == 1 {
+                        panic!("decoder");
+                    }
+                    if n == 2 {
+                        anyhow::bail!("render");
+                    }
+                    Ok(Page {
+                        number: n,
+                        width: 640,
+                        height: 480,
+                        blocks: vec![],
+                        warnings: vec![],
+                        preserve_pdf_text: false,
+                    })
+                })
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(pages[0].width, 640);
+        assert!(pages[0].warnings[0].contains("decoder"));
+        assert!(pages[1].warnings[0].contains("render"));
+        assert_eq!(pages[2].number, 3);
+        assert!(pages[2].warnings.is_empty());
+        assert!(
+            recover_page(4, &control, |_| {
+                control.cancel();
+                anyhow::bail!("cancel")
+            })
+            .is_err()
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -695,6 +779,7 @@ mod tests {
                         width: 400,
                         height: 300,
                         blocks: vec![],
+                        preserve_pdf_text: false,
                         warnings: vec!["test warning".into()],
                     }],
                 })),

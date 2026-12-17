@@ -37,6 +37,7 @@ fn recognized_with(path: &Path, label: &str) -> Result<Document> {
             width: image.width(),
             height: image.height(),
             blocks: vec![b],
+            preserve_pdf_text: false,
             warnings: vec![],
         });
     }
@@ -256,5 +257,50 @@ fn selection_keeps_unrecognized_pdf_pages_intact() -> Result<()> {
         .map(|id| result.get_page_contents(id).len())
         .collect::<Vec<_>>();
     assert_eq!(pages, [1, 2, 1, 1]);
+    Ok(())
+}
+
+#[test]
+fn skip_existing_ocr_masks_only_covered_pixels_and_keeps_the_layer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("scan.png");
+    RgbImage::from_pixel(400, 200, Rgb([0; 3])).save(&image)?;
+    let pdf = dir.path().join("scan.pdf");
+    let control = Control::default();
+    save(
+        &recognized_with(&image, "ABCD")?,
+        Format::Pdf,
+        &pdf,
+        false,
+        &control,
+    )?;
+    let source = Source::open(&pdf)?;
+    let mut doc = recognized_with(&pdf, "extra")?;
+    let mut page = doc.pages.remove(0);
+    let mut extra = std::mem::take(&mut page.blocks);
+    let page = source.recognize_page(1, 144, true, &control, |pixels| {
+        for x in 51..249 {
+            assert_eq!(pixels.get_pixel(x, 60)[0], 255, "x={x}");
+        }
+        assert_eq!(pixels.get_pixel(60, 100)[0], 0);
+        assert_eq!(pixels.get_pixel(380, 60)[0], 0);
+        Ok(page)
+    })?;
+    doc.pages.push(page);
+    let out = dir.path().join("saved.pdf");
+    save(&doc, Format::Pdf, &out, false, &control)?;
+    let result = Pdf::load(&out)?;
+    assert_eq!(result.extract_text(&[1])?.matches("ABCD").count(), 1);
+
+    // New text elsewhere on the scan must be added alongside the old layer.
+    let quad = Quad::rect(50., 120., 300., 32.);
+    extra[0].quad = quad;
+    extra[0].lines[0].quad = quad;
+    doc.pages[0].blocks = extra;
+    let mixed = dir.path().join("mixed.pdf");
+    save(&doc, Format::Pdf, &mixed, false, &control)?;
+    let text = Pdf::load(&mixed)?.extract_text(&[1])?;
+    assert_eq!(text.matches("ABCD").count(), 1);
+    assert_eq!(text.matches("extra").count(), 1);
     Ok(())
 }

@@ -18,7 +18,7 @@ use zip::ZipArchive;
 
 /// Recover a Rust unwind, not an abort or a native crash. Callers isolate
 /// mutable model state and publish only completed results.
-pub(crate) fn protect<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn protect<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|payload| {
         let detail = payload
             .downcast_ref::<&str>()
@@ -85,7 +85,7 @@ impl Settings {
     }
 }
 
-/// CLI/MCP owns its model, unlike the strict API which borrows an Engine.
+/// Owns the model across pages, unlike the strict API which borrows an Engine.
 /// Keep the original load mode: MCP loads Auto once for all later modes.
 pub struct RecoveringEngine {
     assets: Assets,
@@ -104,7 +104,7 @@ impl RecoveringEngine {
         })
     }
 
-    fn with_engine<T>(
+    pub fn with_engine<T>(
         &mut self,
         options: &Settings,
         control: &Control,
@@ -469,6 +469,14 @@ fn check_archive(path: &Path) -> Result<()> {
 }
 
 pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
+    collect_with_warnings(inputs, recursive, |warning| eprintln!("Warning: {warning}"))
+}
+
+pub fn collect_with_warnings(
+    inputs: &[PathBuf],
+    recursive: bool,
+    mut warn: impl FnMut(String),
+) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for input in inputs {
@@ -486,7 +494,20 @@ pub fn collect(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
                     continue;
                 }
                 if archive(p) {
-                    check_archive(p)?;
+                    if let Err(error) = check_archive(p) {
+                        let detail = format!("{error:#}");
+                        let path = p.display().to_string();
+                        let reason = if detail.contains(&path) {
+                            detail
+                        } else {
+                            format!("{path} · {detail}")
+                        };
+                        warn(message!(
+                            "압축 파일 건너뜀 · {reason}",
+                            "Skipped archive · {reason}"
+                        ));
+                        continue;
+                    }
                     if seen.insert(key(p)) {
                         files.push(p.to_owned());
                     }
@@ -605,6 +626,7 @@ mod tests {
             width: 12,
             height: 24,
             blocks: Vec::new(),
+            preserve_pdf_text: false,
             warnings: Vec::new(),
         }
     }
@@ -962,6 +984,15 @@ mod tests {
         writer.start_file("notes.txt", options).unwrap();
         writer.write_all(b"text").unwrap();
         writer.finish().unwrap();
+        let image = tmp.path().join("ok.png");
+        std::fs::write(&image, []).unwrap();
+        std::fs::write(tmp.path().join("broken.zip"), b"invalid").unwrap();
+        let mut warnings = Vec::new();
+        let files =
+            collect_with_warnings(&[tmp.path().into()], true, |w| warnings.push(w)).unwrap();
+        assert_eq!(files, [image]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("notes.zip")));
         assert!(collect(&[archive], false).is_err());
     }
 

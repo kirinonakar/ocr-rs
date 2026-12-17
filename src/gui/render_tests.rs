@@ -647,6 +647,7 @@ fn toggle_translates_existing_results_without_source_files() -> Result<()> {
                 number,
                 width: 400,
                 height: 200,
+                preserve_pdf_text: false,
                 warnings: vec![],
                 blocks: vec![Block {
                     kind: "text".into(),

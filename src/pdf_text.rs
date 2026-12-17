@@ -12,7 +12,10 @@ use hayro::{
 use image::{Rgb, RgbImage};
 
 #[derive(Default)]
-pub(crate) struct Glyphs(Vec<(Rect, char)>);
+pub(crate) struct Glyphs {
+    pub(crate) visible: Vec<(Rect, char)>,
+    hidden: Vec<Rect>,
+}
 
 impl Device<'_> for Glyphs {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {}
@@ -30,9 +33,6 @@ impl Device<'_> for Glyphs {
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, '_>, props: DrawProps<'_>, mode: &DrawMode) {
-        if matches!(mode, DrawMode::Invisible) {
-            return;
-        }
         for g in run.glyphs() {
             let c = match g.as_unicode() {
                 Some(BfString::Char(c)) => c,
@@ -42,11 +42,29 @@ impl Device<'_> for Glyphs {
             if c.is_whitespace() {
                 continue;
             }
-            if let Glyph::Outline(glyph) = &**g {
+            // Searchable scans often use an empty font. Its outline has no
+            // ink, so mask the advance cell in the same 1000-unit text space.
+            if matches!(mode, DrawMode::Invisible) {
+                let width = match &**g {
+                    Glyph::Outline(glyph) => glyph.advance_width(),
+                    Glyph::Type3(glyph) => glyph.advance_width(),
+                }
+                .filter(|w| *w > 0.)
+                .unwrap_or(500.);
+                let rect = (props.transform * g.transform()).transform_rect_bbox(Rect::new(
+                    0.,
+                    -170.,
+                    f64::from(width),
+                    830.,
+                ));
+                if rect.is_finite() && rect.width() > 0. && rect.height() > 0. {
+                    self.hidden.push(rect);
+                }
+            } else if let Glyph::Outline(glyph) = &**g {
                 let rect = (props.transform * g.transform())
                     .transform_rect_bbox(glyph.outline().bounding_box());
                 if rect.width() > 0. && rect.height() > 0. && rect.is_finite() {
-                    self.0.push((rect, c));
+                    self.visible.push((rect, c));
                 }
             }
         }
@@ -57,9 +75,9 @@ fn enclosed(c: char) -> bool {
 }
 
 impl Glyphs {
-    pub fn read(page: &PdfPage<'_>, transform: Affine, image: &RgbImage) -> Self {
+    pub fn read(page: &PdfPage<'_>, transform: Affine, (width, height): (u32, u32)) -> Self {
         let mut glyphs = Self::default();
-        let target = Rect::new(0., 0., image.width() as f64, image.height() as f64);
+        let target = Rect::new(0., 0., width as f64, height as f64);
         let mut ctx = Context::new(
             transform,
             target,
@@ -72,7 +90,7 @@ impl Glyphs {
     }
 
     pub fn mask(&self, image: &mut RgbImage) {
-        for (rect, _) in &self.0 {
+        for rect in self.visible.iter().map(|(r, _)| r).chain(&self.hidden) {
             let r = rect.expand();
             for y in (r.y0 as u32)..(r.y1 as u32).min(image.height()) {
                 for x in (r.x0 as u32)..(r.x1 as u32).min(image.width()) {
@@ -84,7 +102,7 @@ impl Glyphs {
 
     pub fn restore(&self, page: &mut Page) {
         if !self
-            .0
+            .visible
             .iter()
             .any(|(_, c)| enclosed(*c) || matches!(c, '?' | '(' | '（' | '㈎'..='㈛'))
         {
@@ -101,7 +119,7 @@ impl Glyphs {
             for line in &mut block.lines {
                 let [l, t, r, b] = line.quad.bounds();
                 let mut glyphs: Vec<_> = self
-                    .0
+                    .visible
                     .iter()
                     .filter(|(q, _)| {
                         let p = q.center();
@@ -318,6 +336,8 @@ fn masks_unembedded_cjk() -> anyhow::Result<()> {
         dictionary! {},
         b"BT /Kr 32 Tf 20 88 Td <D55CAE00> Tj ET\n\
           BT /Jp 32 Tf 20 24 Td <65E5672C> Tj ET\n\
+          BT /Kr 20 Tf 3 Tr 110 110 Td <D55C> Tj ET\n\
+          113 111 5 5 re f\n\
           120 70 10 10 re f\n"
             .to_vec(),
     ));
@@ -342,7 +362,7 @@ fn masks_unembedded_cjk() -> anyhow::Result<()> {
     let mut image = source.render(1, 144)?;
     let page = &source.pdf().unwrap().pages()[0];
     let transform = crate::source::pixel_to_pdf(page, 144)?.inverse();
-    let glyphs = Glyphs::read(page, transform, &image);
+    let glyphs = Glyphs::read(page, transform, image.dimensions());
     let has_ink = |image: &RgbImage, y| {
         image
             .view(0, y, 200, 150)
@@ -350,8 +370,13 @@ fn masks_unembedded_cjk() -> anyhow::Result<()> {
             .any(|(_, _, p)| p[0] < 128)
     };
     assert!(has_ink(&image, 0) && has_ink(&image, 150));
-    assert_eq!(glyphs.0.iter().map(|g| g.1).collect::<String>(), "한글日本");
+    assert_eq!(
+        glyphs.visible.iter().map(|g| g.1).collect::<String>(),
+        "한글日本"
+    );
+    assert!(image.get_pixel(230, 74)[0] < 128);
     glyphs.mask(&mut image);
+    assert_eq!(image.get_pixel(230, 74)[0], 255);
     assert!(!has_ink(&image, 0) && !has_ink(&image, 150));
     assert!(image.get_pixel(250, 150)[0] < 128, "keep the vector square");
     Ok(())

@@ -639,7 +639,7 @@ impl Engine {
 impl Source {
     /// Only borrow the native model for inference, not rendering or glyph
     /// processing. A bad PDF page need not invalidate a healthy model.
-    pub(crate) fn recognize_page(
+    pub fn recognize_page(
         &self,
         number: usize,
         dpi: u32,
@@ -656,8 +656,11 @@ impl Source {
         let mut image = self.render(number, dpi)?;
         let glyphs = if let Some((pdf, page_number)) = self.pdf_page(number) {
             let page = &pdf.pages()[page_number - 1];
-            let glyphs =
-                crate::pdf_text::Glyphs::read(page, pixel_to_pdf(page, dpi)?.inverse(), &image);
+            let glyphs = crate::pdf_text::Glyphs::read(
+                page,
+                pixel_to_pdf(page, dpi)?.inverse(),
+                image.dimensions(),
+            );
             if skip_pdf_text {
                 glyphs.mask(&mut image);
             }
@@ -667,6 +670,7 @@ impl Source {
         };
         let mut page = recognize(&image)
             .with_context(|| message!("{number}쪽 인식 실패", "OCR failed on page {number}"))?;
+        page.preserve_pdf_text = skip_pdf_text && glyphs.is_some();
         if !skip_pdf_text && let Some(glyphs) = glyphs {
             glyphs.restore(&mut page);
         }

@@ -338,6 +338,7 @@ mod tests {
             width: 100,
             height: 100,
             blocks: vec![block(vec![line("한국오시험", 0.), line("東京", 20.)])],
+            preserve_pdf_text: false,
             warnings: vec![],
         };
         apply(

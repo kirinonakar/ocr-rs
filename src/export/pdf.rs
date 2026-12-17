@@ -1,8 +1,9 @@
 //! Searchable text is written with rendering mode 3. For PDF input, append
 //! only the updated page dictionaries, font and text streams as a new revision.
+mod position;
 use crate::locale::tr;
 use crate::message;
-use crate::{Control, Document, Line, Page, Source, source::pixel_to_pdf};
+use crate::{Control, Document, Page, Source, source::pixel_to_pdf};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, write::ZlibEncoder};
 use hayro::kurbo::{Affine, Point};
@@ -10,6 +11,7 @@ use image::RgbImage;
 use lopdf::{
     Dictionary, Document as Pdf, IncrementalDocument, Object, ObjectId, Stream, dictionary,
 };
+use position::Positions;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write as _,
@@ -51,6 +53,9 @@ pub(super) fn write(
         let font = Font::add(doc.pages.iter(), &mut update.new_document)?;
         for page in &doc.pages {
             control.check()?;
+            if page.preserve_pdf_text && page.blocks.is_empty() {
+                continue;
+            }
             let id = *pages
                 .get(&(page.number as u32))
                 .context(tr("페이지 번호 오류", "Invalid page number"))?;
@@ -59,7 +64,24 @@ pub(super) fn write(
                 .get(page.number - 1)
                 .context(tr("원본 페이지 없음", "Source page missing"))?;
             let transform = pixel_to_pdf(pdf_page, doc.dpi)?;
-            overlay(&mut update, id, page, transform, &font)?;
+            let mut positions = Positions::default();
+            let raster;
+            if doc.translated.is_none() {
+                if !page.preserve_pdf_text {
+                    positions.glyphs = crate::pdf_text::Glyphs::read(
+                        pdf_page,
+                        transform.inverse(),
+                        (page.width, page.height),
+                    )
+                    .visible;
+                }
+                if positions.glyphs.is_empty() && !page.blocks.is_empty() {
+                    // A failed optional alignment pass must not prevent export.
+                    raster = crate::batch::protect(|| source.render(page.number, doc.dpi)).ok();
+                    positions.image = raster.as_ref();
+                }
+            }
+            overlay(&mut update, id, page, transform, &font, &positions)?;
         }
         update.save_to(out)?;
     } else {
@@ -109,6 +131,17 @@ fn raster_page(
     let ratio = 72. / dpi as f64;
     let width = w as f64 * ratio;
     let height = h as f64 * ratio;
+    let transform = Affine::new([ratio, 0., 0., -ratio, 0., height]);
+    let text = text_stream(
+        page,
+        transform,
+        font,
+        "OcrRs",
+        &Positions {
+            image: Some(&raster),
+            glyphs: vec![],
+        },
+    )?;
     let (color_space, pixels) =
         if preview && let Some((palette, indices)) = super::indexed_preview(&raster) {
             let last = palette.len() / 3 - 1;
@@ -149,8 +182,7 @@ fn raster_page(
         dictionary! {},
         format!("q\n{width:.5} 0 0 {height:.5} 0 0 cm\n/Original Do\nQ\n").into_bytes(),
     ));
-    let transform = Affine::new([ratio, 0., 0., -ratio, 0., height]);
-    let text = pdf.add_object(text_stream(page, transform, font, "OcrRs")?);
+    let text = pdf.add_object(text);
     Ok(pdf.add_object(dictionary! {
         "Type"=>"Page", "Parent"=>tree, "MediaBox"=>vec![0.into(),0.into(),width.into(),height.into()],
         "Resources"=>dictionary!{ "XObject"=>dictionary!{"Original"=>image_id}, "Font"=>dictionary!{"OcrRs"=>font.id} },
@@ -227,6 +259,7 @@ fn overlay(
     page: &Page,
     transform: Affine,
     font: &Font,
+    positions: &Positions,
 ) -> Result<()> {
     let prev = update.get_prev_documents();
     let mut node = prev.get_dictionary(id)?.clone();
@@ -258,22 +291,23 @@ fn overlay(
             )),
         }
     }
-    // A second OCR run on our own output replaces its prior text layer.
+    // Replace our previous layer only when OCR included those regions.
     contents.retain(|item| {
-        !prev
-            .dereference(item)
-            .ok()
-            .and_then(|(_, o)| o.as_stream().ok())
-            .is_some_and(|s| {
-                s.dict
-                    .get(MARKER)
-                    .and_then(Object::as_bool)
-                    .unwrap_or(false)
-            })
+        page.preserve_pdf_text
+            || !prev
+                .dereference(item)
+                .ok()
+                .and_then(|(_, o)| o.as_stream().ok())
+                .is_some_and(|s| {
+                    s.dict
+                        .get(MARKER)
+                        .and_then(Object::as_bool)
+                        .unwrap_or(false)
+                })
     });
     let layer = update
         .new_document
-        .add_object(text_stream(page, transform, font, &name)?);
+        .add_object(text_stream(page, transform, font, &name, positions)?);
     // Put the fully isolated invisible stream first. Even a page ending with
     // a non-identity CTM or a clipping path cannot move the OCR coordinates.
     contents.insert(0, Object::Reference(layer));
@@ -282,10 +316,19 @@ fn overlay(
     Ok(())
 }
 
-fn text_stream(page: &Page, transform: Affine, font: &Font, name: &str) -> Result<Stream> {
+fn text_stream(
+    page: &Page,
+    transform: Affine,
+    font: &Font,
+    name: &str,
+    positions: &Positions,
+) -> Result<Stream> {
     let mut buf = format!("q\nBT\n/{name} 1 Tf\n3 Tr\n");
     for line in page.blocks.iter().flat_map(|b| &b.lines) {
-        add_line(&mut buf, line, transform, font)?;
+        let text = crate::inline::plain(&line.text).replace(char::is_control, "");
+        for (part, quad) in positions.parts(&text, line.quad) {
+            add_line(&mut buf, part, quad, transform, font)?;
+        }
     }
     buf.push_str("ET\nQ\n");
     let mut stream = Stream::new(dictionary! {MARKER=>true}, buf.into_bytes());
@@ -293,9 +336,15 @@ fn text_stream(page: &Page, transform: Affine, font: &Font, name: &str) -> Resul
     Ok(stream)
 }
 
-fn add_line(buf: &mut String, line: &Line, transform: Affine, font: &Font) -> Result<()> {
+fn add_line(
+    buf: &mut String,
+    text: &str,
+    quad: crate::Quad,
+    transform: Affine,
+    font: &Font,
+) -> Result<()> {
     let point = |u, v| {
-        let [x, y] = line.quad.point(u, v);
+        let [x, y] = quad.point(u, v);
         transform * Point::new(x as f64, y as f64)
     };
     let baseline = point(0., 0.83);
@@ -303,14 +352,11 @@ fn add_line(buf: &mut String, line: &Line, transform: Affine, font: &Font) -> Re
     let up = point(0.5, 0.) - point(0.5, 1.);
     let mut units = 0.;
     let mut encoded = String::new();
-    for c in crate::inline::plain(&line.text)
-        .chars()
-        .filter(|c| !c.is_control())
-    {
+    for c in text.chars() {
         units += width(c) as f64 / 1000.;
         write!(encoded, "{:04X}", font.codes[&c])?;
     }
-    if encoded.is_empty() || !line.quad.valid() {
+    if encoded.is_empty() || !quad.valid() {
         return Ok(());
     }
     writeln!(
