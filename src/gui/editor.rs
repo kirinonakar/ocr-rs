@@ -551,6 +551,7 @@ impl BlockEditor {
             } else {
                 "editor-cancel"
             })
+            .cursor_pointer()
             .tooltip(shortcut_tip(
                 pal,
                 text,
