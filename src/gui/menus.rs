@@ -644,7 +644,9 @@ impl Workspace {
                                 .when(e.error.is_some(), |d| {
                                     d.child(icon(Icon::Alert, 14., pal.red))
                                 })
-                                .when(e.complete(), |d| d.child(icon(Icon::Check, 14., pal.green)))
+                                .when(e.complete(self.settings.translate.as_ref()), |d| {
+                                    d.child(icon(Icon::Check, 14., pal.green))
+                                })
                         })),
                 )
                 .child(

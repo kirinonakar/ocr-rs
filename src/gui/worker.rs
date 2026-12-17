@@ -114,7 +114,67 @@ pub fn preview_worker(events: UnboundedSender<Event>) -> mpsc::Sender<PreviewReq
 
 pub struct Input {
     pub path: PathBuf,
-    pub completed: Option<Arc<Document>>,
+    pub cached: Option<Arc<Document>>,
+}
+
+impl Input {
+    pub fn full_document(&self) -> Option<&Arc<Document>> {
+        self.cached
+            .as_ref()
+            .filter(|d| d.pages.len() == d.total_pages)
+    }
+
+    fn original(
+        self,
+        engine: Option<&mut Engine>,
+        settings: &Settings,
+        control: &Control,
+        events: &UnboundedSender<Event>,
+        index: usize,
+    ) -> Result<Document> {
+        // Translation is a separate stage. A cancelled or failed attempt
+        // leaves all OCR pages intact, so retry without opening the source.
+        if let Some(doc) = self.full_document().filter(|d| d.translated.is_none()) {
+            return Ok((**doc).clone());
+        }
+        let native = engine.context(tr("모델 준비 실패", "Model not ready"))?;
+        native.set_mode(settings.mode)?;
+        let source = Source::open(&self.path)?;
+        let previous = self.cached.filter(|d| {
+            d.translated.is_none()
+                && d.source_sha256 == source.fingerprint()
+                && d.total_pages == source.count()
+        });
+        let done = previous.as_ref().map_or(0, |d| d.pages.len());
+        let dpi = previous.as_ref().map_or(settings.dpi, |d| d.dpi);
+        let backend = native.backend().to_owned();
+        let mut tail = native.run_filtered(
+            &source,
+            dpi,
+            settings.skip_pdf_text,
+            Some(&format!("{}-", done + 1)),
+            control,
+            |p| {
+                let _ = events.send(Event::Page(
+                    index,
+                    Document {
+                        source: source.path.clone(),
+                        source_sha256: source.fingerprint().into(),
+                        total_pages: source.count(),
+                        dpi,
+                        model: "PaddleOCR-VL-1.8",
+                        backend: backend.clone(),
+                        translated: None,
+                        pages: vec![p.clone()],
+                    },
+                ));
+            },
+        )?;
+        if let Some(prev) = previous {
+            tail.pages.splice(0..0, prev.pages.iter().cloned());
+        }
+        Ok(tail)
+    }
 }
 
 pub enum Work {
@@ -340,19 +400,26 @@ impl Work {
             } => {
                 let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
                 let session = translation.get_or_insert_with(|| Session::new(assets, device));
+                let mut warnings = 0;
                 for (index, source) in documents {
                     control.check()?;
                     let mut translated = (*source).clone();
                     session.translate_document(&mut translated, &target, control)?;
                     control.check()?;
+                    warnings += translated
+                        .pages
+                        .iter()
+                        .map(|p| p.warnings.len())
+                        .sum::<usize>();
                     events
                         .send(Event::Result(index, Ok(Arc::new(translated))))
                         .ok()
                         .context(tr("종료됨", "Closed"))?;
                 }
+                let note = warning_note(warnings);
                 Ok(message!(
-                    "번역 완료 · {target}",
-                    "Translation complete · {target}"
+                    "번역 완료 · {target}{note}",
+                    "Translation complete · {target}{note}"
                 ))
             }
             Work::Discover(paths) => {
@@ -420,7 +487,9 @@ impl Work {
                     control,
                     source_page.as_mut(),
                 )?;
-                if let Some(target) = &settings.translate {
+                // Correct the displayed version. One correction must not mark
+                // a pending, untranslated document as entirely translated.
+                if let Some(target) = &doc.translated {
                     let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
                     let session =
                         translation.get_or_insert_with(|| Session::new(assets, settings.device));
@@ -467,11 +536,11 @@ impl Work {
                     .into_iter()
                     .next()
                     .context(tr("페이지 결과가 없습니다", "No page result"))?;
-                let source_page = settings.translate.as_ref().map(|_| page.clone());
-                if let Some(target) = &settings.translate {
+                let source_page = doc.translated.as_ref().map(|_| page.clone());
+                if let Some(target) = &doc.translated {
                     let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
-                    let session = translation
-                        .get_or_insert_with(|| Session::new(assets, settings.device));
+                    let session =
+                        translation.get_or_insert_with(|| Session::new(assets, settings.device));
                     session.translate_page(&mut page, None, target, control)?;
                 }
                 let _ = events.send(Event::Corrected(index, number, page, source_page));
@@ -503,69 +572,37 @@ impl Work {
                 for (i, (input, job)) in files.into_iter().zip(&jobs).enumerate() {
                     control.check()?;
                     let doc = if let Some(doc) = input
-                        .completed
-                        .as_ref()
-                        .filter(|d| d.pages.len() == d.total_pages)
+                        .full_document()
+                        .filter(|d| d.translated == settings.translate)
                     {
                         reused += 1;
                         doc.clone()
                     } else {
-                        let native = engine
-                            .as_deref_mut()
-                            .context(tr("모델 준비 실패", "Model not ready"))?;
-                        native.set_mode(settings.mode)?;
                         events
                             .send(Event::Start(i))
                             .ok()
                             .context(tr("종료됨", "Closed"))?;
                         let result = protect(|| {
-                            let source = Source::open(&job.path)?;
-                            let previous = input.completed.filter(|d| {
-                                d.source_sha256 == source.fingerprint()
-                                    && d.total_pages == source.count()
-                            });
-                            let done = previous.as_ref().map_or(0, |d| d.pages.len());
-                            let dpi = previous.as_ref().map_or(settings.dpi, |d| d.dpi);
-                            let backend = native.backend().to_owned();
-                            let mut tail = native.run_filtered(
-                                &source,
-                                dpi,
-                                settings.skip_pdf_text,
-                                Some(&format!("{}-", done + 1)),
+                            let mut tail = input.original(
+                                engine.as_deref_mut(),
+                                &settings,
                                 control,
-                                |p| {
-                                    let _ = events.send(Event::Page(
-                                        i,
-                                        Document {
-                                            source: source.path.clone(),
-                                            source_sha256: source.fingerprint().into(),
-                                            total_pages: source.count(),
-                                            dpi,
-                                            model: "PaddleOCR-VL-1.8",
-                                            backend: backend.clone(),
-                                            translated: None,
-                                            pages: vec![p.clone()],
-                                        },
-                                    ));
-                                },
+                                events,
+                                i,
                             )?;
-                            if let Some(prev) = previous {
-                                tail.pages.splice(0..0, prev.pages.iter().cloned());
-                            }
                             if let Some(target) = &settings.translate {
-                                let assets = assets
-                                    .context(tr("모델 준비 실패", "Model not ready"))?;
+                                let assets =
+                                    assets.context(tr("모델 준비 실패", "Model not ready"))?;
                                 let session = translation
                                     .get_or_insert_with(|| Session::new(assets, settings.device));
                                 session.translate_document(&mut tail, target, control)?;
                             }
+                            control.check()?;
                             Ok(tail)
                         });
                         match result {
                             Ok(doc) => {
                                 pages += doc.pages.len();
-                                warnings +=
-                                    doc.pages.iter().map(|p| p.warnings.len()).sum::<usize>();
                                 let doc = Arc::new(doc);
                                 let _ = events.send(Event::Result(i, Ok(doc.clone())));
                                 doc
@@ -577,6 +614,7 @@ impl Work {
                             }
                         }
                     };
+                    warnings += doc.pages.iter().map(|p| p.warnings.len()).sum::<usize>();
                     for (format, destination) in &job.targets {
                         control.check()?;
                         control.status(message!(
@@ -598,19 +636,15 @@ impl Work {
                         failures[0]
                     ));
                 }
+                let note = warning_note(warnings);
                 if let Some((dir, _)) = output {
                     return Ok(message!(
-                        "문서 {}개 저장 완료 · 기존 결과 {reused}개 · {}",
-                        "Saved {} documents · {reused} reused · {}",
+                        "문서 {}개 저장 완료 · 기존 결과 {reused}개{note} · {}",
+                        "Saved {} documents · {reused} reused{note} · {}",
                         jobs.len(),
                         dir.display()
                     ));
                 }
-                let note = if warnings > 0 {
-                    message!(" · 경고 {warnings}건", " · Warnings {warnings}")
-                } else {
-                    String::new()
-                };
                 Ok(message!(
                     "{pages}쪽 인식 완료 · {:.1}초{note}",
                     "Processed {pages} pages · {:.1}s{note}",
@@ -618,5 +652,82 @@ impl Work {
                 ))
             }
         }
+    }
+}
+
+fn warning_note(warnings: usize) -> String {
+    if warnings > 0 {
+        message!(" · 경고 {warnings}건", " · Warnings {warnings}")
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translation_batch_never_exports_a_pending_original_on_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let assets = Assets::new(Some(dir.path().to_owned()))?;
+        let settings = Settings {
+            translate: Some(Default::default()),
+            ..Default::default()
+        };
+        let file = |name: &str, translated| {
+            let path = dir.path().join(name);
+            Input {
+                path: path.clone(),
+                cached: Some(Arc::new(Document {
+                    source: path,
+                    source_sha256: String::new(),
+                    total_pages: 1,
+                    dpi: 144,
+                    model: "test",
+                    backend: String::new(),
+                    translated,
+                    pages: vec![Page {
+                        number: 1,
+                        width: 400,
+                        height: 300,
+                        blocks: vec![],
+                        warnings: vec!["test warning".into()],
+                    }],
+                })),
+            }
+        };
+        let work = |files| Work::Recognize {
+            files,
+            settings: settings.clone(),
+            output: Some((dir.path().to_owned(), vec![Format::Json])),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // No OCR engine and no source files. Only the pending document should
+        // try translation, which must fail without the optional model.
+        let result = work(vec![
+            file("ready.pdf", settings.translate.clone()),
+            file("pending.pdf", None),
+        ])
+        .run(None, Some(&assets), &mut None, &Control::default(), &tx);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains(ocr_rs::assets::TRANSLATOR)
+        );
+        assert!(dir.path().join("ready.ocr.json").is_file());
+        assert!(!dir.path().join("pending.ocr.json").exists());
+        assert!(matches!(rx.try_recv(), Ok(Event::Start(1))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Result(1, Err(_)))));
+        let summary = work(vec![file("cached.pdf", settings.translate.clone())]).run(
+            None,
+            None,
+            &mut None,
+            &Control::default(),
+            &tx,
+        )?;
+        assert!(summary.contains(&warning_note(1)));
+        Ok(())
     }
 }

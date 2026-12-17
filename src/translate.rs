@@ -115,6 +115,27 @@ pub struct Translator {
     pub backend: String,
 }
 
+// An interrupted decoder must not expose its partial output as usable text.
+// Cancellation and backend failures are errors, never recoverable stop reasons.
+enum Generation {
+    Complete(String),
+    Incomplete(&'static str),
+}
+
+impl Generation {
+    fn finished(bytes: Vec<u8>) -> Self {
+        let Ok(mut text) = String::from_utf8(bytes) else {
+            return Self::Incomplete(tr("잘못된 번역 인코딩", "Invalid translation encoding"));
+        };
+        clean_ruby(&mut text);
+        if text.trim().is_empty() {
+            Self::Incomplete(tr("빈 번역 결과", "Empty translation"))
+        } else {
+            Self::Complete(text.trim().to_owned())
+        }
+    }
+}
+
 impl Translator {
     fn new(assets: &Assets, device: Device, control: &Control) -> Result<Self> {
         assets.verify_translator(control)?;
@@ -193,7 +214,12 @@ impl Translator {
     }
 
     /// Greedy generation for one prompt of the Hy-MT3 chat format.
-    fn generate(&mut self, prompt: &str, max_tokens: usize, control: &Control) -> Result<String> {
+    fn generate(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        control: &Control,
+    ) -> Result<Generation> {
         let api = self.api;
         let ctx = self.ctx.0;
         let prompt = CString::new(prompt).context(tr(
@@ -295,24 +321,26 @@ impl Translator {
             let mut id = (api.llama_sampler_sample)(sampler.0, ctx, -1);
             let mut ids = Vec::new();
             let mut bytes = Vec::new();
-            let mut warning = None;
             let mut piece = vec![0u8; 512];
             loop {
                 control.check()?;
                 ensure!(id >= 0, tr("토큰 생성 실패", "Token generation failed"));
                 if (api.llama_vocab_is_eog)(vocab, id) {
-                    break;
+                    return Ok(Generation::finished(bytes));
+                }
+                // The token immediately after the budget may be the stop token.
+                if ids.len() >= max_tokens {
+                    return Ok(Generation::Incomplete(tr(
+                        "출력 토큰 한도 도달",
+                        "Output token limit reached",
+                    )));
                 }
                 ids.push(id);
                 if stuck(&ids) {
-                    warning = Some(
-                        tr(
-                            "동일한 내용이 반복되어 번역을 중단했습니다",
-                            "Repetition detected. Translation stopped.",
-                        )
-                        .to_owned(),
-                    );
-                    break;
+                    return Ok(Generation::Incomplete(tr(
+                        "번역 반복 감지",
+                        "Repetition detected",
+                    )));
                 }
                 let mut n = (api.llama_token_to_piece)(
                     vocab,
@@ -339,16 +367,6 @@ impl Translator {
                 }
                 ensure!(n >= 0, tr("토큰 변환 실패", "Token conversion failed"));
                 bytes.extend_from_slice(&piece[..n as usize]);
-                if ids.len() >= max_tokens {
-                    warning = Some(
-                        tr(
-                            "출력 토큰 한도에 도달했습니다",
-                            "Output token limit reached",
-                        )
-                        .to_owned(),
-                    );
-                    break;
-                }
                 (api.llama_batch_ext_clear)(batch.0);
                 let index = (api.llama_batch_ext_add_token)(batch.0, 0, id);
                 let positions = [pos, pos, pos, 0];
@@ -366,56 +384,58 @@ impl Translator {
                 );
                 id = (api.llama_sampler_sample)(sampler.0, ctx, 0);
             }
-            if let Some(w) = warning {
-                control.status(w);
-            }
-            Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
         }
     }
 
     /// Translate text of any length by splitting it into context-sized pieces.
+    /// Without a page to carry a warning, fail explicitly on an incomplete piece.
     pub fn text(&mut self, text: &str, target: &Target, control: &Control) -> Result<String> {
-        let text = without_ruby(text);
-        if text.trim().is_empty() {
-            return Ok(String::new());
-        }
-        let mut out = Vec::new();
-        for piece in chunks(&text) {
-            control.check()?;
-            let budget = (piece.chars().count() * 3).clamp(128, 2048);
-            let prompt = format!(
-                "<｜hy_begin▁of▁sentence｜><｜hy_User｜>Translate the following text into {target}. Note that you should only output the translated result without any additional explanation:\n{piece}<｜hy_Assistant｜>"
-            );
-            let translated = self.generate(&prompt, budget, control)?;
-            if !translated.is_empty() {
-                out.push(translated);
-            }
-        }
-        let mut result = out.join("\n");
-        clean_ruby(&mut result);
-        Ok(result)
+        self.text_with_fallback(text, target, control, |_, reason| anyhow::bail!("{reason}"))
+    }
+
+    fn text_with_fallback(
+        &mut self,
+        text: &str,
+        target: &Target,
+        control: &Control,
+        fallback: impl FnMut(usize, &str) -> Result<()>,
+    ) -> Result<String> {
+        translate_chunks(
+            text,
+            control,
+            |piece, budget| {
+                let prompt = format!(
+                    "<｜hy_begin▁of▁sentence｜><｜hy_User｜>Translate the following text into {target}. Note that you should only output the translated result without any additional explanation:\n{piece}<｜hy_Assistant｜>"
+                );
+                self.generate(&prompt, budget, control)
+            },
+            fallback,
+        )
     }
 
     /// Replace the recognized text with its translation. Geometry stays intact
     /// so overlays and exported boxes keep matching the original page.
-    pub fn document(&mut self, doc: &mut Document, target: &Target, control: &Control) -> Result<()> {
-        doc.translated = Some(target.clone());
+    pub fn document(
+        &mut self,
+        doc: &mut Document,
+        target: &Target,
+        control: &Control,
+    ) -> Result<()> {
         let total: usize = doc.pages.iter().map(|p| p.blocks.len()).sum();
-        if total == 0 {
-            return Ok(());
-        }
         let mut done = 0;
         for page in &mut doc.pages {
-            for block in &mut page.blocks {
+            for (index, block) in page.blocks.iter_mut().enumerate() {
                 control.check()?;
                 done += 1;
                 control.status(message!(
                     "번역 중 · {done}/{total} · {target}",
                     "Translating · {done}/{total} · {target}"
                 ));
-                translate_block(self, block, target, control)?;
+                translate_block(self, block, index + 1, &mut page.warnings, target, control)?;
             }
         }
+        control.check()?;
+        doc.translated = Some(target.clone());
         Ok(())
     }
 
@@ -443,10 +463,73 @@ impl Translator {
                 "번역 중 · {done}/{total} · {target}",
                 "Translating · {done}/{total} · {target}"
             ));
-            translate_block(self, block, target, control)?;
+            translate_block(self, block, done, &mut page.warnings, target, control)?;
         }
         Ok(())
     }
+}
+
+/// Prefer a sentence or word boundary near the midpoint, with a character
+/// boundary as a fallback for scripts with no spaces.
+fn retry_split(piece: &str) -> Option<[&str; 2]> {
+    let piece = piece.trim();
+    let count = piece.chars().count();
+    let mid = count / 2;
+    let (at, ch) = piece
+        .char_indices()
+        .enumerate()
+        .filter(|(i, _)| (i + 1).abs_diff(mid) <= count / 4)
+        .min_by_key(|(i, (_, ch))| {
+            let boundary = ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？');
+            (!boundary, (i + 1).abs_diff(mid))
+        })?
+        .1;
+    let (a, b) = piece.split_at(at + ch.len_utf8());
+    Some([a.trim_end(), b.trim_start()])
+}
+
+/// Retry at most once per half, keeping the original output budget. The
+/// replacement is atomic: never mix a translated prefix with a missing suffix.
+fn translate_chunks(
+    text: &str,
+    control: &Control,
+    mut generate: impl FnMut(&str, usize) -> Result<Generation>,
+    mut fallback: impl FnMut(usize, &str) -> Result<()>,
+) -> Result<String> {
+    let text = without_ruby(text);
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = Vec::new();
+    for (i, piece) in chunks(&text).into_iter().enumerate() {
+        let budget = (piece.chars().count() * 3).clamp(128, 2048);
+        let mut attempt = |input: &str| -> Result<Generation> {
+            control.check()?;
+            let result = generate(input, budget)?;
+            control.check()?;
+            Ok(result)
+        };
+        let mut result = attempt(&piece)?;
+        if matches!(result, Generation::Incomplete(_))
+            && let Some([a, b]) = retry_split(&piece)
+        {
+            result = match attempt(a)? {
+                Generation::Complete(left) => match attempt(b)? {
+                    Generation::Complete(right) => Generation::Complete(format!("{left}\n{right}")),
+                    failed => failed,
+                },
+                failed => failed,
+            };
+        }
+        match result {
+            Generation::Complete(value) => out.push(value),
+            Generation::Incomplete(reason) => {
+                fallback(i + 1, reason)?;
+                out.push(piece);
+            }
+        }
+    }
+    Ok(out.join("\n"))
 }
 
 /// True when the block still matches the previously recognized page content.
@@ -462,7 +545,7 @@ fn unchanged(block: &Block, original: &[Block]) -> bool {
     })
 }
 
-// Clean the translated copy even for skipped labels and empty model responses.
+// Clean the translated copy even for skipped labels.
 // Line weights for reflow should reflect only the visible base characters.
 fn clean_block_ruby(block: &mut Block) {
     clean_ruby(&mut block.text);
@@ -475,6 +558,8 @@ fn clean_block_ruby(block: &mut Block) {
 fn translate_block(
     translator: &mut Translator,
     block: &mut Block,
+    number: usize,
+    warnings: &mut Vec<String>,
     target: &Target,
     control: &Control,
 ) -> Result<()> {
@@ -482,22 +567,31 @@ fn translate_block(
         return Ok(());
     }
     clean_block_ruby(block);
+    let translate = |text: &str| {
+        translator.text_with_fallback(text, target, control, |part, reason| {
+            let warning = message!(
+                "번역 · 영역 {number}, 조각 {part} · {reason} · 원문 유지",
+                "Translation · Block {number}, chunk {part} · {reason} · Kept original text"
+            );
+            control.status(&warning);
+            warnings.push(warning);
+            Ok(())
+        })
+    };
     if block.table.is_some() {
-        return translate_cells(translator, block, target, control);
+        return translate_cells(block, control, translate);
     }
     if block.kind == "chart" {
-        return translate_labels(translator, block, target, control);
+        return translate_labels(block, control, translate);
     }
-    translate_region(translator, block, target, control)
+    translate_region(block, translate)
 }
 
 /// One request carries the whole region so the model keeps the context of the
 /// passage, then the result is fitted back onto the recognized line boxes.
 fn translate_region(
-    translator: &mut Translator,
     block: &mut Block,
-    target: &Target,
-    control: &Control,
+    translate: impl FnOnce(&str) -> Result<String>,
 ) -> Result<()> {
     let original = if block.kind == "vertical_text" {
         // Vertical columns break sentences mid-line, so join them directly.
@@ -514,7 +608,7 @@ fn translate_region(
     if original.is_empty() || !original.chars().any(char::is_alphabetic) {
         return Ok(());
     }
-    let translated = translator.text(&original, target, control)?.trim().to_owned();
+    let translated = translate(&original)?;
     if translated.is_empty() {
         return Ok(());
     }
@@ -538,10 +632,9 @@ fn translate_region(
 
 /// Chart labels sit in separate boxes, so each label is translated on its own.
 fn translate_labels(
-    translator: &mut Translator,
     block: &mut Block,
-    target: &Target,
     control: &Control,
+    mut translate: impl FnMut(&str) -> Result<String>,
 ) -> Result<()> {
     for line in &mut block.lines {
         control.check()?;
@@ -549,7 +642,7 @@ fn translate_labels(
         if original.is_empty() || !original.chars().any(char::is_alphabetic) {
             continue;
         }
-        let translated = translator.text(original, target, control)?;
+        let translated = translate(original)?;
         if !translated.is_empty() {
             line.text = translated;
         }
@@ -562,10 +655,9 @@ fn translate_labels(
 
 /// Each table cell is one region; merged cells keep their spanning geometry.
 fn translate_cells(
-    translator: &mut Translator,
     block: &mut Block,
-    target: &Target,
     control: &Control,
+    mut translate: impl FnMut(&str) -> Result<String>,
 ) -> Result<()> {
     let Some(table) = &block.table else {
         return Ok(());
@@ -594,7 +686,7 @@ fn translate_cells(
         if original.is_empty() || !original.chars().any(char::is_alphabetic) {
             continue;
         }
-        let translated = translator.text(&original, target, control)?.trim().to_owned();
+        let translated = translate(&original)?;
         if translated.is_empty() {
             continue;
         }
@@ -897,6 +989,81 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_translation_retries_both_halves_once() {
+        let mut calls = Vec::new();
+        let source = "가".repeat(100);
+        let output = translate_chunks(
+            &source,
+            &Control::default(),
+            |text, budget| {
+                calls.push((text.chars().count(), budget));
+                Ok(match calls.len() {
+                    1 => Generation::Incomplete("token limit"),
+                    2 => Generation::Complete("first".into()),
+                    3 => Generation::Complete("second".into()),
+                    _ => panic!("unexpected extra attempt"),
+                })
+            },
+            |_, _| panic!("both retries succeeded"),
+        )
+        .unwrap();
+        assert_eq!(output, "first\nsecond");
+        assert_eq!(calls, [(100, 300), (50, 300), (50, 300)]);
+    }
+
+    #[test]
+    fn failed_retry_preserves_the_entire_middle_chunk_with_a_warning() {
+        let middle = "文".repeat(CHUNK);
+        let mut calls = 0;
+        let mut warnings = Vec::new();
+        let result = translate_chunks(
+            &format!("before\n{middle}\nafter"),
+            &Control::default(),
+            |text, _| {
+                calls += 1;
+                Ok(match calls {
+                    1 | 5 => Generation::Complete(text.to_uppercase()),
+                    2 => Generation::finished(Vec::new()),
+                    3 => Generation::Complete("discard this partial result".into()),
+                    4 => Generation::Incomplete("repetition"),
+                    _ => panic!("unbounded retries"),
+                })
+            },
+            |part, reason| {
+                warnings.push((part, reason.to_owned()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, format!("BEFORE\n{middle}\nAFTER"));
+        assert_eq!(warnings, [(2, "repetition".to_owned())]);
+    }
+
+    #[test]
+    fn empty_translation_and_cancellation_are_not_successes() {
+        for bytes in [vec![0xff], b"  ".to_vec(), b"<rt>reading</rt>".to_vec()] {
+            let result = translate_chunks(
+                "字",
+                &Control::default(),
+                |_, _| Ok(Generation::finished(bytes.clone())),
+                |_, reason| anyhow::bail!("{reason}"),
+            );
+            assert!(result.is_err());
+        }
+        let control = Control::default();
+        let result = translate_chunks(
+            "text",
+            &control,
+            |_, _| {
+                control.cancel();
+                Ok(Generation::Incomplete("interrupted"))
+            },
+            |_, _| panic!("cancellation must not fall back"),
+        );
+        assert!(result.is_err());
+    }
 
     #[test]
     fn translation_removes_readings_without_losing_base_or_scripts() {

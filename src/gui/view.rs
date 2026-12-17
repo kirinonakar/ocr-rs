@@ -44,10 +44,11 @@ impl Workspace {
             } else {
                 message!("인식 ({pending})", "Run ({pending})")
             }
-        } else if self
-            .current()
-            .is_some_and(|e| e.doc.is_some() && !e.complete())
+        } else if self.settings.translate.is_some()
+            && self.current().is_some_and(|e| e.complete(None))
         {
+            tr("번역 재시도", "Retry translation").to_owned()
+        } else if pending > 0 && self.current().is_some_and(|e| e.doc.is_some()) {
             tr("이어 인식", "Resume").to_owned()
         } else if self.can_save_all() {
             tr("다시 인식", "Run again").to_owned()
@@ -270,7 +271,7 @@ impl Workspace {
                         .truncate()
                         .when(selected, |l| l.font_weight(FontWeight::SEMIBOLD)),
                 )
-                .when(entry.complete(), |t| {
+                .when(entry.complete(self.settings.translate.as_ref()), |t| {
                     t.child(icon(Icon::Check, 14., pal.green))
                 })
                 .when(entry.error.is_some(), |t| {

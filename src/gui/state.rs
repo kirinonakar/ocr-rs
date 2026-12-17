@@ -14,6 +14,7 @@ use ocr_rs::{
     export,
     inference::{Device, Mode},
     source::{EXTENSIONS, forget_password, password_required, remember_password},
+    translate::Target as LanguageTarget,
 };
 use std::{
     path::{Path, PathBuf},
@@ -166,12 +167,15 @@ impl Entry {
         }
     }
 
-    fn show_translation(&mut self, enabled: bool) {
-        if self.alternate.is_some()
+    fn show_translation(&mut self, target: Option<&LanguageTarget>) {
+        // If the requested language isn't cached, show the original while
+        // translation is pending. Never translate an earlier translation.
+        if let Some(other) = &self.alternate
+            && (other.translated.is_none() || other.translated.as_ref() == target)
             && self
                 .doc
                 .as_ref()
-                .is_some_and(|d| d.translated.is_some() != enabled)
+                .is_some_and(|d| d.translated.as_ref() != target)
         {
             std::mem::swap(&mut self.doc, &mut self.alternate);
             std::mem::swap(&mut self.undo, &mut self.alternate_undo);
@@ -184,7 +188,7 @@ impl Entry {
             self.doc = Some(Arc::new(page));
             self.undo = None;
         } else {
-            self.show_translation(false);
+            self.show_translation(None);
             if let Some(doc) = &mut self.doc {
                 Arc::make_mut(doc).pages.extend(page.pages);
             }
@@ -203,10 +207,31 @@ impl Entry {
         self.alternate_undo = self.undo.take().filter(|_| self.alternate.is_some());
     }
 
-    pub fn complete(&self) -> bool {
+    pub fn complete(&self, target: Option<&LanguageTarget>) -> bool {
         self.doc
             .as_ref()
-            .is_some_and(|d| d.pages.len() == d.total_pages)
+            .is_some_and(|d| d.pages.len() == d.total_pages && d.translated.as_ref() == target)
+    }
+
+    fn input(&self, target: Option<&LanguageTarget>, reuse: bool, force: bool) -> Input {
+        let cached = if force {
+            None
+        } else if self.complete(target) {
+            // A normal single-document Run again intentionally starts over.
+            self.doc.clone().filter(|_| reuse)
+        } else {
+            // The final Page event can arrive before translation fails or
+            // is cancelled. Keep those OCR pages, including manual edits.
+            self.doc
+                .iter()
+                .chain(&self.alternate)
+                .find(|d| d.translated.is_none())
+                .cloned()
+        };
+        Input {
+            path: self.path.clone(),
+            cached,
+        }
     }
     pub fn name(&self) -> String {
         self.path
@@ -411,11 +436,14 @@ impl Workspace {
         self.current().and_then(Entry::page)
     }
     pub fn can_save_all(&self) -> bool {
-        !self.entries.is_empty() && self.entries.iter().all(Entry::complete)
+        !self.entries.is_empty() && self.pending() == 0
     }
 
     pub fn pending(&self) -> usize {
-        self.entries.iter().filter(|e| !e.complete()).count()
+        self.entries
+            .iter()
+            .filter(|e| !e.complete(self.settings.translate.as_ref()))
+            .count()
     }
 
     fn preload(&mut self) {
@@ -504,17 +532,12 @@ impl Workspace {
                     && let Some(doc) = &mut entry.doc
                     && number <= doc.pages.len()
                 {
-                    if let Some(original) = original {
-                        if doc.translated.is_none() {
-                            entry.alternate = Some(doc.clone());
-                            entry.alternate_undo = entry.undo.take();
-                            Arc::make_mut(doc).translated = self.settings.translate.clone();
-                        }
-                        if let Some(source) = &mut entry.alternate {
-                            let previous = &mut Arc::make_mut(source).pages[number - 1];
-                            entry.alternate_undo =
-                                Some((number, std::mem::replace(previous, original)));
-                        }
+                    if let Some(original) = original
+                        && let Some(source) = &mut entry.alternate
+                    {
+                        let previous = &mut Arc::make_mut(source).pages[number - 1];
+                        entry.alternate_undo =
+                            Some((number, std::mem::replace(previous, original)));
                     }
                     let previous = &mut Arc::make_mut(doc).pages[number - 1];
                     entry.undo = Some((number, std::mem::replace(previous, page)));
@@ -606,6 +629,7 @@ impl Workspace {
 
                     match result {
                         Ok(doc) => {
+                            e.error = None;
                             e.finish_document(doc);
                         }
                         Err(error) if !self.busy.as_ref().is_some_and(Control::cancelled) => {
@@ -779,10 +803,7 @@ impl Workspace {
         let target = self.settings.translate.as_ref();
         let mut documents = Vec::new();
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            let cached = entry.alternate.as_ref().and_then(|d| d.translated.as_ref());
-            if target.is_none() || cached == target {
-                entry.show_translation(target.is_some());
-            }
+            entry.show_translation(target);
             if target.is_some()
                 && let Some(doc) = &entry.doc
                 && doc.translated.is_none()
@@ -824,33 +845,25 @@ impl Workspace {
             .to_owned();
             return;
         }
-        if (target.is_some() || !reuse || self.pending() > 0)
-            && (!self.ready || self.model_error.is_some())
+        let files: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let force = target.is_some_and(|t| match t {
+                    Target::All => true,
+                    Target::Document => i == self.selected,
+                    Target::Page => false,
+                });
+                e.input(self.settings.translate.as_ref(), reuse, force)
+            })
+            .collect();
+        if (!self.ready || self.model_error.is_some())
+            && files.iter().any(|f| f.full_document().is_none())
         {
             self.menu = Some(Menu::Models);
             return;
         }
-        let files = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| Input {
-                path: e.path.clone(),
-                completed: if target.is_some_and(|t| match t {
-                    Target::All => true,
-                    Target::Document => i == self.selected,
-                    Target::Page => false,
-                }) {
-                    None
-                } else if !e.complete() && e.doc.as_ref().is_some_and(|d| d.translated.is_some()) {
-                    e.alternate.clone()
-                } else if reuse || !e.complete() {
-                    e.doc.clone()
-                } else {
-                    None
-                },
-            })
-            .collect();
         self.launch(
             Work::Recognize {
                 settings: self.settings.clone(),
@@ -1038,16 +1051,17 @@ impl Workspace {
                 self.menu = Some(Menu::Interface);
             }
             TranslationLanguage(_) | ToggleTranslation if !busy => {
+                self.finish_edit(true, window, cx);
                 if let TranslationLanguage(index) = action {
                     self.options.translation_language =
                         ocr_rs::translate::Target::new(LANGUAGES[index]);
                     self.menu = Some(Menu::Interface);
                 } else {
-                    self.finish_edit(true, window, cx);
                     self.options.translation_enabled = !self.options.translation_enabled;
                 }
-                self.settings.translate = self.options.translation_target();
-                if matches!(action, ToggleTranslation) {
+                let target = self.options.translation_target();
+                if target != self.settings.translate {
+                    self.settings.translate = target;
                     self.switch_translation();
                 }
                 if let Err(e) = self.options.save(&self.config_dir) {
@@ -1155,6 +1169,19 @@ impl Workspace {
                     self.message =
                         tr("이전 인식 결과로 되돌렸습니다", "Restored previous result").into();
                 }
+            }
+            Toggle(super::state::Menu::Save) | Save(_) | SavePng | SavePdf
+                if self
+                    .current()
+                    .and_then(|e| e.doc.as_ref())
+                    .is_some_and(|doc| doc.translated != self.settings.translate) =>
+            {
+                self.error = true;
+                self.message = tr(
+                    "번역이 끝나지 않았습니다. 실행을 눌러 계속하거나 번역을 끄고 원문을 저장하세요.",
+                    "Translation is pending. Run to continue or turn off Translate to save the original.",
+                )
+                .into();
             }
             Toggle(which) => {
                 if menu != Some(which) {
@@ -1504,10 +1531,9 @@ fn mcp_config(cli: &Path, models: &Path, toml: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn translated_result_keeps_original_pages_until_edited_or_replaced() {
-        let mut entry = Entry::new("document.pdf".into());
-        let page = |number| Document {
+
+    fn page(number: usize) -> Document {
+        Document {
             source: "document.pdf".into(),
             source_sha256: String::new(),
             total_pages: 2,
@@ -1522,7 +1548,45 @@ mod tests {
                 blocks: vec![],
                 warnings: vec![],
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn translation_retry_reuses_ocr_after_final_page_without_a_result() {
+        let target = LanguageTarget::default();
+        let mut entry = Entry::new("document.pdf".into());
+        entry.receive_page(page(1));
+        entry.receive_page(page(2));
+        // Cancellation or a fatal error: no successful Result event follows.
+        let original = entry.doc.clone().unwrap();
+        assert!(entry.complete(None));
+        assert!(!entry.complete(Some(&target)));
+        for reuse in [false, true] {
+            let input = entry.input(Some(&target), reuse, false);
+            assert!(Arc::ptr_eq(input.full_document().unwrap(), &original));
+        }
+        assert!(entry.input(Some(&target), true, true).cached.is_none());
+
+        let mut translated = (*original).clone();
+        translated.translated = Some(target.clone());
+        let translated = Arc::new(translated);
+        entry.finish_document(translated.clone());
+        assert!(entry.complete(Some(&target)));
+        assert!(entry.input(Some(&target), false, false).cached.is_none());
+        let other = LanguageTarget::new("Japanese");
+        entry.show_translation(Some(&other));
+        assert!(!entry.complete(Some(&other)));
+        let input = entry.input(Some(&other), true, false);
+        assert!(Arc::ptr_eq(input.full_document().unwrap(), &original));
+        entry.show_translation(Some(&target));
+        let input = entry.input(Some(&target), true, false);
+        assert!(Arc::ptr_eq(input.full_document().unwrap(), &translated));
+    }
+
+    #[test]
+    fn translated_result_keeps_original_pages_until_edited_or_replaced() {
+        let target = LanguageTarget::default();
+        let mut entry = Entry::new("document.pdf".into());
         entry.receive_page(page(1));
         entry.receive_page(page(2));
         entry.number = 2;
@@ -1532,21 +1596,21 @@ mod tests {
         let translated = Arc::new(translated);
         entry.finish_document(translated.clone());
         entry.undo = Some((2, entry.page().unwrap().clone()));
-        entry.show_translation(false);
+        entry.show_translation(None);
         assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &original));
         assert_eq!(entry.page().unwrap().number, 2);
         assert!(entry.undo.is_none());
-        entry.show_translation(true);
+        entry.show_translation(Some(&target));
         assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &translated));
         assert!(entry.undo.is_some());
-        entry.show_translation(false);
+        entry.show_translation(None);
         entry.invalidate_translation();
-        entry.show_translation(true);
+        entry.show_translation(Some(&target));
         assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &original));
         entry.finish_document(translated);
         entry.receive_page(page(1));
-        entry.show_translation(true);
-        assert!(!entry.complete());
+        entry.show_translation(Some(&target));
+        assert!(!entry.complete(Some(&target)));
         assert!(entry.alternate.is_none());
     }
 
