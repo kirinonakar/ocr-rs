@@ -144,6 +144,7 @@ pub enum Action {
     ClearRecent,
     ToggleLayoutDeform,
     SkipPdfText,
+    ExcludeRuby,
     TranslationLanguage(usize),
     ToggleTranslation,
     HtmlBackground,
@@ -824,6 +825,11 @@ impl Workspace {
                 .map(|d| d.markdown())
         };
         if let Some(text) = text.filter(|t| !t.is_empty()) {
+            let text = if self.options.exclude_ruby {
+                ocr_rs::inline::without_ruby(&text)
+            } else {
+                std::borrow::Cow::Borrowed(text.as_str())
+            };
             export::copy_text(&text)?;
             self.message = if index.is_some() {
                 tr("선택한 영역을 복사했습니다", "Block copied")
@@ -1079,6 +1085,13 @@ impl Workspace {
             Github => {
                 cx.open_url(GITHUB);
                 self.menu = Some(Menu::About);
+            }
+            ExcludeRuby => {
+                self.options.exclude_ruby = !self.options.exclude_ruby;
+                if let Err(e) = self.options.save(&self.config_dir) {
+                    self.fail(e);
+                }
+                self.menu = Some(Menu::Interface);
             }
             Font(index) => {
                 self.options.font = index.and_then(|i| self.fonts.get(i).cloned());
@@ -1493,12 +1506,15 @@ impl Workspace {
                                     path.set_extension("png");
                                 }
                                 let number = s.current().map_or(1, |e| e.number);
-                                let family = s.output_font().family.to_string();
-                                let background = s.html_background;
+                                let style = super::png::PreviewStyle {
+                                    family: s.output_font().family.to_string(),
+                                    background: s.html_background,
+                                    exclude_ruby: s.options.exclude_ruby,
+                                };
                                 let work = if archive {
-                                    Work::SavePngZip { doc, path, family, background }
+                                    Work::SavePngZip { doc, path, style }
                                 } else {
-                                    Work::SavePng { doc, number, path, family, background }
+                                    Work::SavePng { doc, number, path, style }
                                 };
                                 s.launch(work, tr("저장 중", "Saving…"));
                             }
@@ -1516,14 +1532,17 @@ impl Workspace {
                                 } else {
                                     vec![s.current().map_or(1, |e| e.number)]
                                 };
-                                let family = s.output_font().family.to_string();
+                                let style = super::png::PreviewStyle {
+                                    family: s.output_font().family.to_string(),
+                                    background: s.html_background,
+                                    exclude_ruby: s.options.exclude_ruby,
+                                };
                                 s.launch(
                                     Work::SavePdf {
                                         doc,
                                         numbers,
                                         path,
-                                        family,
-                                        background: s.html_background,
+                                        style,
                                     },
                                     tr("저장 중", "Saving…"),
                                 );

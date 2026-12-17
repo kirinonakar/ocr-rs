@@ -238,21 +238,18 @@ pub enum Work {
         doc: Arc<Document>,
         number: usize,
         path: PathBuf,
-        family: String,
-        background: bool,
+        style: super::png::PreviewStyle,
     },
     SavePngZip {
         doc: Arc<Document>,
         path: PathBuf,
-        family: String,
-        background: bool,
+        style: super::png::PreviewStyle,
     },
     SavePdf {
         doc: Arc<Document>,
         numbers: Vec<usize>,
         path: PathBuf,
-        family: String,
-        background: bool,
+        style: super::png::PreviewStyle,
     },
 }
 
@@ -485,29 +482,22 @@ impl Work {
                 doc,
                 number,
                 path,
-                family,
-                background,
+                style,
             } => {
-                super::png::write(&doc, number, &path, &family, background, control)?;
+                super::png::write(&doc, number, &path, &style, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
-            Work::SavePngZip {
-                doc,
-                path,
-                family,
-                background,
-            } => {
-                super::png::write_zip(&doc, &path, &family, background, control)?;
+            Work::SavePngZip { doc, path, style } => {
+                super::png::write_zip(&doc, &path, &style, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
             Work::SavePdf {
                 doc,
                 numbers,
                 path,
-                family,
-                background,
+                style,
             } => {
-                super::png::write_pdf(&doc, &numbers, &path, &family, background, control)?;
+                super::png::write_pdf(&doc, &numbers, &path, &style, control)?;
                 Ok(message!("저장 완료 · {}", "Saved · {}", path.display()))
             }
             Work::Correct {

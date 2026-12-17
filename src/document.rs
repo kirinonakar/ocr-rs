@@ -185,6 +185,43 @@ fn widened(block: &Block, frame: Quad) -> Quad {
 }
 
 impl Block {
+    /// Vertical readings can extend beyond the detector box into the
+    /// right gutter. Mask the original ink even when readings are hidden.
+    pub fn background_mask(&self) -> Quad {
+        if self.kind != "vertical_text" {
+            return self.quad;
+        }
+        let [l, t, r, b] = self.quad.bounds();
+        let edge = self
+            .lines
+            .iter()
+            .map(|line| {
+                let [x, _, right, _] = line.quad.bounds();
+                right + (right - x) * 0.55
+            })
+            .fold(r, f32::max);
+        Quad::rect(l, t, edge.min(r + 7.) - l, b - t)
+    }
+
+    /// Strip readings only on the display copy so the toggle is reversible.
+    pub fn display_with_ruby_hidden(&self, hide: bool) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        if hide
+            && (crate::inline::has_ruby(&self.text)
+                || crate::inline::has_ruby(&self.markdown)
+                || self
+                    .lines
+                    .iter()
+                    .any(|line| crate::inline::has_ruby(&line.text)))
+        {
+            let mut copy = self.clone();
+            crate::inline::clean_block_ruby(&mut copy);
+            Cow::Owned(copy)
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
+
     pub fn source_lines(&self) -> &[Line] {
         self.table
             .as_ref()
@@ -284,11 +321,13 @@ impl Block {
         {
             return None;
         }
-        Some(if vertical {
-            widened(self, frame)
-        } else {
-            self.quad
-        })
+        Some(
+            if vertical && !matches!(self.kind.as_str(), "doc_title" | "paragraph_title") {
+                widened(self, frame)
+            } else {
+                self.quad
+            },
+        )
     }
 
     pub fn is_formula(&self) -> bool {

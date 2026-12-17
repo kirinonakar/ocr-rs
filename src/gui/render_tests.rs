@@ -150,10 +150,14 @@ fn start_and_settings() -> Result<()> {
         s.act(Action::ToggleLayoutDeform, w, cx);
         assert!(s.settings.use_layout_deform);
         s.act(Action::SkipPdfText, w, cx);
+        s.act(Action::ExcludeRuby, w, cx);
         let saved = ocr_rs::output_options::OutputOptions::read(root.path());
         assert_eq!(saved.font, s.options.font);
         assert!(saved.use_layout_deform);
         assert!(saved.skip_pdf_text);
+        assert!(saved.exclude_ruby);
+        s.act(Action::ExcludeRuby, w, cx);
+        assert!(!s.options.exclude_ruby);
     })?;
     handle.update(&mut cx, |s, w, cx| s.act(Action::Dismiss, w, cx))?;
     render(&mut cx, handle, "empty-dark-en")?;
@@ -484,6 +488,60 @@ fn await_work(cx: &mut HeadlessAppContext, handle: WindowHandle<Workspace>) -> R
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "set OCR_RS_TEST_IMAGE to a Japanese page with adjacent vertical paragraphs and ruby"]
+fn vertical_ruby_and_horizontal_translation() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let config = tempfile::tempdir()?;
+    let assets = Assets::new(None)?;
+    let image = PathBuf::from(std::env::var_os("OCR_RS_TEST_IMAGE").unwrap());
+    let handle = cx.open_window(size(px(1600.), px(1100.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, config.path().to_owned(), vec![image], w, cx))
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, w, cx| s.act(Action::Run, w, cx))?;
+    await_work(&mut cx, handle)?;
+    let source = handle.update(&mut cx, |s, w, cx| {
+        assert!(!s.error, "{}", s.message);
+        s.act(Action::View(Tab::Html), w, cx);
+        s.current().unwrap().doc.clone().unwrap()
+    })?;
+    assert!(
+        source.pages[0]
+            .blocks
+            .iter()
+            .any(|b| ocr_rs::inline::has_ruby(&b.text))
+    );
+    render(&mut cx, handle, "vertical-ruby")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::ExcludeRuby, w, cx);
+        s.act(Action::Dismiss, w, cx);
+    })?;
+    render(&mut cx, handle, "vertical-base")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::ExcludeRuby, w, cx);
+        assert!(Arc::ptr_eq(
+            &source,
+            s.current().unwrap().doc.as_ref().unwrap()
+        ));
+        s.act(Action::View(Tab::Markdown), w, cx);
+    })?;
+    render(&mut cx, handle, "inline-ruby")?;
+    handle.update(&mut cx, |s, w, cx| {
+        s.act(Action::View(Tab::Html), w, cx);
+        s.act(Action::ToggleTranslation, w, cx);
+    })?;
+    await_work(&mut cx, handle)?;
+    handle.update(&mut cx, |s, _, _| {
+        assert!(!s.error, "{}", s.message);
+        let blocks = &s.page().unwrap().blocks;
+        assert!(blocks.len() < source.pages[0].blocks.len());
+        assert!(blocks.iter().all(|b| !ocr_rs::inline::has_ruby(&b.text)));
+    })?;
+    render(&mut cx, handle, "horizontal-translation")
 }
 
 #[test]

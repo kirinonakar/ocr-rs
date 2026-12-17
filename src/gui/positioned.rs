@@ -349,8 +349,9 @@ impl Workspace {
         let mut handles = Vec::new();
         let number = page.number;
         for (index, block) in page.blocks.iter().enumerate() {
-            let original = block.quad;
-            let display = block.positioned();
+            let original = block.background_mask();
+            let filtered = block.display_with_ruby_hidden(self.options.exclude_ruby);
+            let display = filtered.positioned();
             let block = display.as_ref();
             let paragraph = block.paragraph_bounds(translated, frame);
             let quad = paragraph.unwrap_or(block.quad);

@@ -4,40 +4,17 @@
 use crate::assets::TRANSLATOR;
 use crate::inference::Device;
 use crate::inference::ffi::{Api, Ptr, c_path};
+use crate::inline::{clean_block_ruby, clean_ruby, without_ruby};
 use crate::locale::tr;
 use crate::message;
 use crate::{Assets, Block, Control, Document, Line, Page};
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, convert::Infallible, ffi::CString, ptr, str::FromStr, sync::LazyLock};
+use std::{convert::Infallible, ffi::CString, ptr, str::FromStr};
 
 const CTX: u32 = 8192;
 const BATCH: u32 = 512;
 const CHUNK: usize = 1200;
-
-/// Readings belong to the source language. Keep the base and any unrelated
-/// markup (notably superscripts, subscripts and math) intact.
-fn without_ruby(text: &str) -> Cow<'_, str> {
-    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
-        let tag = |name: &str| format!(r"(?:\\?<|&lt;){name}\s*(?:\\?>|&gt;)");
-        // OCR can omit </rt>. Stop at </ruby> without swallowing the next base.
-        Regex::new(&format!(
-            "(?i){}[^<&]*?{}|{}",
-            tag("(?:rt|rp|rtc)"),
-            tag("/(?:rt|rp|rtc|ruby)"),
-            tag("/?(?:ruby|rb|rt|rp|rtc)")
-        ))
-        .unwrap()
-    });
-    RUBY.replace_all(text, "")
-}
-
-fn clean_ruby(text: &mut String) {
-    if let Cow::Owned(clean) = without_ruby(text) {
-        *text = clean;
-    }
-}
 
 /// Default target language when translation is requested without a language.
 pub const DEFAULT_TARGET: &str = "Korean";
@@ -413,14 +390,17 @@ impl Translator {
         )
     }
 
-    /// Replace the recognized text with its translation. Geometry stays intact
-    /// so overlays and exported boxes keep matching the original page.
+    /// Reflow adjacent vertical paragraphs on the translation copy only.
     pub fn document(
         &mut self,
         doc: &mut Document,
         target: &Target,
         control: &Control,
     ) -> Result<()> {
+        for page in &mut doc.pages {
+            control.check()?;
+            group_vertical_paragraphs(&mut page.blocks, None);
+        }
         let total: usize = doc.pages.iter().map(|p| p.blocks.len()).sum();
         let mut done = 0;
         for page in &mut doc.pages {
@@ -448,6 +428,7 @@ impl Translator {
         target: &Target,
         control: &Control,
     ) -> Result<()> {
+        group_vertical_paragraphs(&mut page.blocks, original);
         let total = page.blocks.len();
         let mut done = 0;
         for block in &mut page.blocks {
@@ -532,6 +513,78 @@ fn translate_chunks(
     Ok(out.join("\n"))
 }
 
+// Join only neighboring columns with matching top and bottom edges.
+// Large gutters and offset speech balloons are separate translation units.
+fn adjacent_paragraphs(a: &Block, b: &Block) -> bool {
+    let [l, t, r, d] = a.quad.bounds();
+    let [x, y, u, v] = b.quad.bounds();
+    let height = (d - t).min(v - y);
+    let gap = (l - u).max(x - r);
+    let pitch = ((r - l) / a.lines.len().max(1) as f32).min((u - x) / b.lines.len().max(1) as f32);
+    height > 0.
+        && (t - y).abs().max((d - v).abs()) <= height * 0.08
+        && gap.abs() <= (pitch * 0.45).min(height * 0.04)
+}
+
+fn vertical_body(block: &Block) -> String {
+    if block.lines.is_empty() {
+        return block.text.lines().map(str::trim).collect();
+    }
+    block.lines.iter().map(|line| line.text.trim()).collect()
+}
+
+fn group_vertical_paragraphs(blocks: &mut Vec<Block>, previous: Option<&Page>) {
+    let eligible = |b: &Block| {
+        b.kind == "vertical_text"
+            && b.table.is_none()
+            && !b.text.trim().is_empty()
+            && !previous.is_some_and(|page| unchanged(b, &page.blocks))
+    };
+    let mut i = 0;
+    while i < blocks.len() {
+        let mut end = i + 1;
+        if eligible(&blocks[i]) {
+            while end < blocks.len()
+                && eligible(&blocks[end])
+                && adjacent_paragraphs(&blocks[end - 1], &blocks[end])
+            {
+                end += 1;
+            }
+        }
+        if end > i + 1 {
+            let group = &mut blocks[i..end];
+            group.sort_by(|a, b| b.quad.bounds()[0].total_cmp(&a.quad.bounds()[0]));
+            let [mut l, mut t, mut r, mut d] = group[0].quad.bounds();
+            for block in &group[1..] {
+                let [x, y, u, v] = block.quad.bounds();
+                l = l.min(x);
+                t = t.min(y);
+                r = r.max(u);
+                d = d.max(v);
+            }
+            let quad = crate::Quad::rect(l, t, r - l, d - t);
+            let paragraphs = group.iter().map(vertical_body).collect::<Vec<_>>();
+            let h = 1. / paragraphs.len() as f32;
+            let merged = &mut group[0];
+            merged.kind = "text".into();
+            merged.quad = quad;
+            merged.text = paragraphs.join("\n");
+            merged.markdown = merged.text.clone();
+            merged.lines = paragraphs
+                .into_iter()
+                .enumerate()
+                .map(|(row, text)| Line {
+                    text,
+                    quad: quad.map(crate::Quad::rect(0., row as f32 * h, 1., h)),
+                    estimated: true,
+                })
+                .collect();
+            blocks.drain(i + 1..end);
+        }
+        i += 1;
+    }
+}
+
 /// True when the block still matches the previously recognized page content.
 fn unchanged(block: &Block, original: &[Block]) -> bool {
     original.iter().any(|o| {
@@ -543,16 +596,6 @@ fn unchanged(block: &Block, original: &[Block]) -> bool {
                 .zip(&block.lines)
                 .all(|(a, b)| a.text == b.text)
     })
-}
-
-// Clean the translated copy even for skipped labels.
-// Line weights for reflow should reflect only the visible base characters.
-fn clean_block_ruby(block: &mut Block) {
-    clean_ruby(&mut block.text);
-    clean_ruby(&mut block.markdown);
-    for line in &mut block.lines {
-        clean_ruby(&mut line.text);
-    }
 }
 
 fn translate_block(
@@ -595,13 +638,7 @@ fn translate_region(
 ) -> Result<()> {
     let original = if block.kind == "vertical_text" {
         // Vertical columns break sentences mid-line, so join them directly.
-        block
-            .lines
-            .iter()
-            .map(|line| line.text.trim())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("")
+        vertical_body(block)
     } else {
         block.text.trim().to_owned()
     };
@@ -612,7 +649,11 @@ fn translate_region(
     if translated.is_empty() {
         return Ok(());
     }
-    if block.lines.len() > 1 {
+    if block.lines.len() > 1 && translated.lines().count() == block.lines.len() {
+        for (line, text) in block.lines.iter_mut().zip(translated.lines()) {
+            line.text = text.to_owned();
+        }
+    } else if block.lines.len() > 1 {
         let pieces = split_like(&translated, &block.lines);
         for (line, text) in block.lines.iter_mut().zip(pieces) {
             line.text = text;
@@ -989,6 +1030,58 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_paragraphs_translate_as_one_horizontal_passage() {
+        use crate::{Quad, output_options::OutputOptions};
+        let paragraph = |x, text: &str| {
+            let quad = Quad::rect(x, 20., 60., 300.);
+            Block {
+                kind: "vertical_text".into(),
+                quad,
+                layout_score: None,
+                text: text.into(),
+                markdown: text.into(),
+                lines: text
+                    .lines()
+                    .map(|s| Line {
+                        text: s.into(),
+                        quad,
+                        estimated: false,
+                    })
+                    .collect(),
+                table: None,
+                bars: vec![],
+            }
+        };
+        let annotated = "<ruby>道<rt>みち</rt></ruby>を\n歩く。";
+        let mut blocks = vec![
+            paragraph(10., "離れた台詞"),
+            paragraph(100., "次の段落。"),
+            paragraph(164., annotated),
+        ];
+        let mut options = OutputOptions::default();
+        options.exclude_ruby = true;
+        let hidden = blocks[2].display_with_ruby_hidden(options.exclude_ruby);
+        assert_eq!(hidden.text, "道を\n歩く。");
+        assert_eq!(hidden.lines[0].text, "道を");
+        options.exclude_ruby = false;
+        assert_eq!(blocks[2].display_with_ruby_hidden(options.exclude_ruby).text, annotated);
+        group_vertical_paragraphs(&mut blocks, None);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, "vertical_text");
+        let merged = &mut blocks[1];
+        assert_eq!(merged.kind, "text");
+        assert_eq!(merged.quad.bounds(), [100., 20., 224., 320.]);
+        clean_block_ruby(merged);
+        translate_region(merged, |input| {
+            assert_eq!(input, "道を歩く。\n次の段落。");
+            Ok("길을 걷는다.\n다음 문단.".into())
+        })
+        .unwrap();
+        assert_eq!(merged.lines[1].text, "다음 문단.");
+        assert!(merged.lines[0].quad.bounds()[1] < merged.lines[1].quad.bounds()[1]);
+    }
 
     #[test]
     fn interrupted_translation_retries_both_halves_once() {

@@ -220,6 +220,11 @@ pub(super) fn scripted(text: &str, pal: Palette) -> Div {
             match piece {
                 ocr_rs::inline::Piece::Ruby(base, reading) => col()
                     .items_center()
+                    .flex_none()
+                    // Move the annotation stack up by half the reading height.
+                    // Its base now shares the center of the plain text line.
+                    .relative()
+                    .top(px(-SIZE * 0.32))
                     .child(label(reading, SIZE * 0.56, pal.ink).line_height(px(SIZE * 0.64)))
                     .child(label(base, SIZE, pal.ink).line_height(px(SIZE * 1.03))),
                 ocr_rs::inline::Piece::Text(t) => {

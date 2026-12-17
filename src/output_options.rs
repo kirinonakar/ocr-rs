@@ -12,6 +12,7 @@ pub struct OutputOptions {
     pub font: Option<String>,
     pub use_layout_deform: bool,
     pub skip_pdf_text: bool,
+    pub exclude_ruby: bool,
     pub translation_language: Target,
     pub translation_enabled: bool,
     #[serde(rename = "translate", skip_serializing)]

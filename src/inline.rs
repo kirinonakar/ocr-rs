@@ -6,7 +6,7 @@
 //! in its own way.
 
 use regex::Regex;
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,39 @@ static RUBY: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Readings belong to the source language. Keep the base and any unrelated
+/// markup (notably superscripts, subscripts and math) intact.
+pub fn without_ruby(text: &str) -> Cow<'_, str> {
+    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
+        let tag = |name: &str| format!(r"(?:\\?<|&lt;){name}\s*(?:\\?>|&gt;)");
+        // OCR can omit </rt>. Stop at </ruby> without swallowing the next base.
+        Regex::new(&format!(
+            "(?i){}[^<&]*?{}|{}",
+            tag("(?:rt|rp|rtc)"),
+            tag("/(?:rt|rp|rtc|ruby)"),
+            tag("/?(?:ruby|rb|rt|rp|rtc)")
+        ))
+        .unwrap()
+    });
+    RUBY.replace_all(text, "")
+}
+
+pub(crate) fn clean_ruby(text: &mut String) {
+    if let Cow::Owned(clean) = without_ruby(text) {
+        *text = clean;
+    }
+}
+
+// Clean the translated copy even for skipped labels.
+// Line weights for reflow should reflect only the visible base characters.
+pub(crate) fn clean_block_ruby(block: &mut crate::Block) {
+    clean_ruby(&mut block.text);
+    clean_ruby(&mut block.markdown);
+    for line in &mut block.lines {
+        clean_ruby(&mut line.text);
+    }
+}
+
 pub fn has_ruby(s: &str) -> bool {
     RUBY.is_match(s)
 }
@@ -67,11 +100,13 @@ pub fn ruby_lines(line: &crate::Line, vertical: bool) -> Option<Vec<crate::Line>
     for piece in pieces {
         let size = piece.text().chars().count() as f32 / total;
         let mut emit = |text: &str, reading: bool| {
-            let (offset, extent) = if reading { (0., 0.35) } else { (0.35, 0.65) };
-            let quad = if vertical {
-                Quad::rect(1. - offset - extent, pos, extent, size)
-            } else {
-                Quad::rect(pos, offset, size, extent)
+            // OCR boxes describe the main glyphs. Keep their center fixed
+            // when readings are shown or hidden.
+            let quad = match (vertical, reading) {
+                (true, false) => Quad::rect(0., pos, 1., size),
+                (true, true) => Quad::rect(1., pos, 0.48, size),
+                (false, false) => Quad::rect(pos, 0.12, size, 0.76),
+                (false, true) => Quad::rect(pos, -0.26, size, 0.38),
             };
             out.push(crate::Line {
                 text: text.into(),
@@ -290,10 +325,13 @@ mod tests {
         };
         let horizontal = ruby_lines(&line, false).unwrap();
         assert_eq!(horizontal[1].text, "みち");
-        assert_eq!(horizontal[1].quad.bounds(), [0., 0., 50., 35.]);
+        assert_eq!(horizontal[0].quad.point(0.5, 0.5)[1], 50.);
+        assert_eq!(horizontal[2].quad.point(0.5, 0.5)[1], 50.);
+        assert!(horizontal[1].quad.bounds()[3] <= horizontal[0].quad.bounds()[1] + 0.001);
         assert_eq!(horizontal[2].quad.bounds()[0], 50.);
         let vertical = ruby_lines(&line, true).unwrap();
-        assert_eq!(vertical[1].quad.bounds(), [65., 0., 100., 50.]);
+        assert_eq!(vertical[0].quad.point(0.5, 0.5)[0], 50.);
+        assert_eq!(vertical[1].quad.bounds()[0], 100.);
         assert_eq!(vertical[2].quad.bounds()[1], 50.);
     }
 

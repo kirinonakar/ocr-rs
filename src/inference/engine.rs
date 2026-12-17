@@ -453,6 +453,24 @@ impl Engine {
                 }
                 line.quad = line.quad.clamp(width as f32, height as f32);
             }
+            // A rotated spotting box can describe just the edge of an
+            // upright Japanese title. Recover its single column from layout.
+            let (w, h) = block.quad.dimensions();
+            if matches!(block.kind.as_str(), "doc_title" | "paragraph_title")
+                && h > w * 2.
+                && let [line] = block.lines.as_mut_slice()
+                && line
+                    .text
+                    .chars()
+                    .any(|c| matches!(c, 'ぁ'..='ヿ' | '一'..='龯'))
+                && !block.quad.contains(line.quad.point(0.5, 0.5))
+            {
+                let advance = h / crate::inline::plain(&line.text).chars().count().max(1) as f32;
+                line.quad = block
+                    .quad
+                    .map(Quad::rect(0., 0., (advance / w).min(1.), 1.));
+                line.estimated = true;
+            }
             super::circles::correct(image, block);
             if block.table.is_none() {
                 block.lines.retain(|line| line.quad.valid());
@@ -729,12 +747,29 @@ fn read_columns(
 ) -> Result<Vec<crate::Line>> {
     let (cw, ch) = (crop.width() as f32, crop.height() as f32);
     let mut lines = Vec::new();
-    for (x, y, r, b) in super::geometry::columns(crop) {
+    // A small reading runs immediately to the right of its main column.
+    // Feed both to the model together so kana never become standalone dialogue.
+    let mut columns = super::geometry::columns(crop).into_iter().peekable();
+    while let Some((mut x, mut y, r, mut b)) = columns.next() {
+        let mut main_right = r;
+        if let Some(&(l, t, right, end)) = columns.peek()
+            && ((r - x) * 10 <= (right - l) * 6 || (x == right && (r - x) * 10 <= (right - l) * 7))
+            && x - right <= (right - l) / 2
+            && end - t >= right - l
+            && y + (right - l) / 3 >= t
+            && b <= end + (right - l) / 3
+        {
+            columns.next();
+            main_right = right;
+            x = l;
+            y = y.min(t);
+            b = b.max(end);
+        }
         let (w, h) = (r - x, b - y);
         let quad = bounds.map(Quad::rect(
             x as f32 / cw,
             y as f32 / ch,
-            w as f32 / cw,
+            (main_right - x) as f32 / cw,
             h as f32 / ch,
         ));
         let column = imageops::crop_imm(crop, x, y, w, h).to_image();
@@ -750,7 +785,12 @@ fn read_columns(
         };
         // Other recovery passes treat the entire vertical block as covered.
         // Retry just this column with more whitespace and the full token budget.
-        let mut read = recognize((w / 7).max(3), max_tokens.min(256))?;
+        let margin = if main_right < r {
+            (w / 24).max(1)
+        } else {
+            (w / 7).max(3)
+        };
+        let mut read = recognize(margin, max_tokens.min(256))?;
         if let Some(reason) = read.warning {
             let [left, top, ..] = quad.bounds();
             let location = format!("vertical_text ({left:.0}, {top:.0}) · {reason}");
@@ -773,7 +813,110 @@ fn read_columns(
             estimated: false,
         });
     }
+    // A whole balloon provides context for small kana and readings that
+    // isolated strips miss. Keep the column coordinates and order.
+    if lines.len() > 1
+        && lines
+            .iter()
+            .any(|l| l.text.chars().any(|c| matches!(c, 'ぁ'..='ヿ')))
+        && let read = generate(crop, max_tokens)?
+        && read.warning.is_none()
+    {
+        reconcile_columns(&mut lines, &read.text);
+    }
+    // When ink from the two bands touches, the detector can give us a
+    // single wide box. Estimate the base width from the vertical advance.
+    for line in &mut lines {
+        if crate::inline::has_ruby(&line.text) {
+            let count = crate::inline::plain(&line.text).chars().count();
+            let (width, height) = line.quad.dimensions();
+            let advance = height / count.max(1) as f32;
+            if count >= 3 && width > advance * 1.10 {
+                let fraction = (advance * 0.85 / width).max(0.65);
+                line.quad = line.quad.map(Quad::rect(0., 0., fraction, 1.));
+            }
+        }
+    }
     Ok(lines)
+}
+
+fn reconcile_columns(lines: &mut [crate::Line], passage: &str) {
+    use crate::inline::{Piece, has_ruby, pieces, plain};
+    let compact = passage
+        .split_whitespace()
+        .collect::<String>()
+        .replace("･･･", "…")
+        .replace("・・・", "…");
+    // Consume each ruby group as a unit, even when it spans several kanji.
+    let mut units = Vec::new();
+    for part in pieces(&compact) {
+        match part {
+            Piece::Ruby(base, reading) => units.push((base, Some(reading))),
+            Piece::Text(t) if !t.contains(['<', '>']) => units.extend(
+                t.char_indices()
+                    .map(|(i, c)| (&t[i..i + c.len_utf8()], None)),
+            ),
+            _ => return,
+        }
+    }
+    let mut units = units.into_iter().peekable();
+    let mut anchored = false;
+    let last = lines.len() - 1;
+    for (i, line) in lines.iter_mut().enumerate() {
+        let base = plain(&line.text);
+        let mut remaining = base.as_str();
+        let mut annotated = String::new();
+        let mut matched = true;
+        while !remaining.is_empty() || i == last {
+            let Some((text, reading)) = units.next() else {
+                break;
+            };
+            if let Some(tail) = remaining.strip_prefix(text) {
+                remaining = tail;
+            } else {
+                matched = false;
+                remaining = remaining
+                    .char_indices()
+                    .nth(text.chars().count())
+                    .map_or("", |(n, _)| &remaining[n..]);
+            }
+            if let Some(kana) = reading {
+                annotated.push_str(&format!("<ruby>{text}<rt>{kana}</rt></ruby>"));
+                // The strip can transcribe small kana inline after the base.
+                if let Some(tail) = remaining.strip_prefix(kana)
+                    && units.peek().is_some_and(|(next, _)| {
+                        tail.starts_with(next) && !remaining.starts_with(next)
+                    })
+                {
+                    remaining = tail;
+                }
+            } else {
+                annotated.push_str(text);
+            }
+        }
+        matched &= remaining.is_empty();
+        if matched && has_ruby(&annotated) {
+            line.text = annotated;
+        } else if !matched && anchored && i == last && short_kana_variant(&base, &annotated) {
+            // The preceding column disambiguates a short kana fragment.
+            line.text = annotated;
+        }
+        anchored = matched;
+    }
+}
+
+fn short_kana_variant(a: &str, b: &str) -> bool {
+    let kana = |c: char| matches!(c,'ぁ'..='ゖ'|'ァ'..='ヺ'|'ー');
+    let (a, b) = (a.chars().collect::<Vec<_>>(), b.chars().collect::<Vec<_>>());
+    (3..=6).contains(&a.len())
+        && a.len().abs_diff(b.len()) <= 1
+        && a.last() == b.last()
+        && a.last().is_some_and(|&c| !c.is_alphanumeric())
+        && a[..a.len() - 1]
+            .iter()
+            .chain(&b[..b.len() - 1])
+            .all(|&c| kana(c))
+        && a.iter().zip(&b).any(|(&x, &y)| kana(x) && x == y)
 }
 
 fn small_crop(image: &RgbImage, region: Region) -> (RgbImage, Quad) {
@@ -822,6 +965,37 @@ fn pad_thin(crop: RgbImage, bounds: Quad) -> (RgbImage, Quad) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_readings_stay_with_their_main_column() {
+        let mut crop = RgbImage::from_pixel(90, 100, Rgb([255; 3]));
+        for (x, w, h) in [(70, 7, 24), (50, 18, 78), (20, 18, 78)] {
+            imageops::replace(&mut crop, &RgbImage::new(w, h), x, 10);
+        }
+        let mut reads = [
+            "住すんでる",
+            "人です",
+            "<ruby>住<rt>す</rt></ruby>んでる人です",
+        ]
+        .into_iter();
+        let lines = read_columns(
+            &crop,
+            Quad::rect(0., 0., 90., 100.),
+            512,
+            &mut vec![],
+            |_, _| {
+                Ok(super::super::vl::Generation {
+                    text: reads.next().unwrap().into(),
+                    warning: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "<ruby>住<rt>す</rt></ruby>んでる");
+        assert_eq!(lines[1].text, "人です");
+        assert!((lines[0].quad.bounds()[2] - 68.).abs() < 0.01);
+    }
 
     #[test]
     fn retries_only_failed_columns_and_reports_unresolved_gaps() {

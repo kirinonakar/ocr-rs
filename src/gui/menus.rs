@@ -288,6 +288,14 @@ impl Workspace {
                     false,
                     cx,
                 ))
+                .child(item(
+                    pal,
+                    Action::ExcludeRuby,
+                    tr("루비 제외", "Hide ruby readings"),
+                    Icon::Text,
+                    self.options.exclude_ruby,
+                    cx,
+                ))
                 .child(group(pal, tr("인식", "Recognition")))
                 .child(item(
                     pal,

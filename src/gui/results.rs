@@ -94,11 +94,14 @@ impl Workspace {
                 .track_scroll(&self.result_scroll)
                 .gap(px(14.))
                 .p(px(24.))
-                .children(
-                    page.blocks
-                        .iter()
-                        .map(|b| super::rich::markdown(b, pal, width - 56.).flex_none()),
-                )
+                .children(page.blocks.iter().map(|b| {
+                    super::rich::markdown(
+                        &b.display_with_ruby_hidden(self.options.exclude_ruby),
+                        pal,
+                        width - 56.,
+                    )
+                    .flex_none()
+                }))
                 .into_any_element();
         }
         let mut body = col()
@@ -179,7 +182,11 @@ impl Workspace {
                         .pt(px(6.))
                         .child(editor.clone())
                         .into_any_element(),
-                    None => result_body(pal, block).into_any_element(),
+                    None => result_body(
+                        pal,
+                        &block.display_with_ruby_hidden(self.options.exclude_ruby),
+                    )
+                    .into_any_element(),
                 });
             body = body.child(match in_place {
                 Some(_) => col()

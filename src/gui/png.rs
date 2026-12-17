@@ -423,11 +423,17 @@ impl Drop for Canvas {
     }
 }
 
+pub struct PreviewStyle {
+    pub family: String,
+    pub background: bool,
+    pub exclude_ruby: bool,
+}
+
 /// Render one page like the positioned HTML preview.
 fn render(
     doc: &Document,
     number: usize,
-    family: &str,
+    style: &PreviewStyle,
     source: Option<&Source>,
     control: &Control,
 ) -> Result<RgbImage> {
@@ -436,7 +442,7 @@ fn render(
         .iter()
         .find(|p| p.number == number)
         .context(tr("페이지 결과가 없습니다", "No page result"))?;
-    let mut canvas = Canvas::new(page.width, page.height, family)?;
+    let mut canvas = Canvas::new(page.width, page.height, &style.family)?;
     // Preserve white paper when the original background is unavailable.
     let background = source.is_some();
     if let Some(source) = source
@@ -450,7 +456,7 @@ fn render(
     let frame = Quad::rect(0., 0., page.width as f32, page.height as f32);
     if background {
         for block in &page.blocks {
-            let [x, y, r, b] = block.quad.bounds();
+            let [x, y, r, b] = block.background_mask().bounds();
             canvas.fill(x, y, r - x, b - y, 0xffffff);
         }
     }
@@ -459,7 +465,8 @@ fn render(
         if !block.quad.valid() {
             continue;
         }
-        let display = block.positioned();
+        let filtered = block.display_with_ruby_hidden(style.exclude_ruby);
+        let display = filtered.positioned();
         let block = display.as_ref();
         let paragraph = block.paragraph_bounds(translated, frame);
         let quad = paragraph.unwrap_or(block.quad);
@@ -570,13 +577,12 @@ pub fn write(
     doc: &Document,
     number: usize,
     path: &Path,
-    family: &str,
-    background: bool,
+    style: &PreviewStyle,
     control: &Control,
 ) -> Result<()> {
     save_progress(control, "PNG", 1, 1, number);
-    let source = background_source(doc, background, control)?;
-    let image = render(doc, number, family, source.as_ref(), control)?;
+    let source = background_source(doc, style.background, control)?;
+    let image = render(doc, number, style, source.as_ref(), control)?;
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     encode_png(&image, &mut out)
         .with_context(|| message!("저장 실패 · {}", "Save failed · {}", path.display()))?;
@@ -589,8 +595,7 @@ pub fn write(
 pub fn write_zip(
     doc: &Document,
     path: &Path,
-    family: &str,
-    background: bool,
+    style: &PreviewStyle,
     control: &Control,
 ) -> Result<()> {
     let target = std::path::absolute(path)?;
@@ -615,14 +620,14 @@ pub fn write_zip(
         if total > 1 {
             save_progress(control, "PNG ZIP", 0, total, 0);
         }
-        let source = background_source(doc, background, control)?;
+        let source = background_source(doc, style.background, control)?;
         let mut zip = zip::ZipWriter::new(BufWriter::new(&mut temp));
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         for (index, page) in doc.pages.iter().enumerate() {
             control.check()?;
             save_progress(control, "PNG ZIP", index + 1, total, page.number);
-            let image = render(doc, page.number, family, source.as_ref(), control)?;
+            let image = render(doc, page.number, style, source.as_ref(), control)?;
             zip.start_file(format!("{:04}.png", page.number), options)?;
             encode_png(&image, &mut zip).with_context(|| {
                 message!("저장 실패 · {}", "Save failed · {}", target.display())
@@ -644,15 +649,14 @@ pub fn write_pdf(
     doc: &Document,
     numbers: &[usize],
     path: &Path,
-    family: &str,
-    background: bool,
+    style: &PreviewStyle,
     control: &Control,
 ) -> Result<()> {
     let total = numbers.len();
     if total > 1 {
         save_progress(control, "PDF", 0, total, 0);
     }
-    let source = background_source(doc, background, control)?;
+    let source = background_source(doc, style.background, control)?;
     let mut current = 0;
     ocr_rs::export::save_preview(
         doc,
@@ -660,7 +664,7 @@ pub fn write_pdf(
         |number| {
             current += 1;
             save_progress(control, "PDF", current, total, number);
-            render(doc, number, family, source.as_ref(), control)
+            render(doc, number, style, source.as_ref(), control)
         },
         path,
         true,
@@ -788,14 +792,17 @@ mod tests {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let control = Control::new(move |msg| tx.send(msg).unwrap());
-        let family = "Malgun Gothic";
-        write_zip(&doc, &dir.path().join("pages.zip"), family, false, &control)?;
+        let style = PreviewStyle {
+            family: "Malgun Gothic".into(),
+            background: false,
+            exclude_ruby: false,
+        };
+        write_zip(&doc, &dir.path().join("pages.zip"), &style, &control)?;
         write_pdf(
             &doc,
             &[12, 3],
             &dir.path().join("pages.pdf"),
-            family,
-            false,
+            &style,
             &control,
         )?;
         for (format, total) in [("PNG ZIP", 3), ("PDF", 2)] {
@@ -807,22 +814,8 @@ mod tests {
                 );
             }
         }
-        write(
-            &doc,
-            7,
-            &dir.path().join("single.png"),
-            family,
-            false,
-            &control,
-        )?;
-        write_pdf(
-            &doc,
-            &[7],
-            &dir.path().join("single.pdf"),
-            family,
-            false,
-            &control,
-        )?;
+        write(&doc, 7, &dir.path().join("single.png"), &style, &control)?;
+        write_pdf(&doc, &[7], &dir.path().join("single.pdf"), &style, &control)?;
         for format in ["PNG", "PDF"] {
             let msg = rx.try_recv()?;
             assert!(msg.contains(format) && msg.contains('7'), "{msg}");
