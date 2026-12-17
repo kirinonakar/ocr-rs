@@ -82,74 +82,40 @@ fn key(text: &str) -> String {
         .collect()
 }
 
-// Small chart legends often repeat the larger headings elsewhere in an
-// infographic. Use a heading only if it occurs twice and is unambiguous.
+pub(crate) fn trace_correction(rule: &str, quad: Quad) {
+    if std::env::var_os("OCR_RS_TRACE").is_some() {
+        eprintln!("postprocess · {rule} · {:?}", quad.bounds());
+    }
+}
+
+// A shared prefix is not evidence that a chart label is wrong (e.g. 서울 수입
+// and 서울 수출). Only restore a single Han character in a repeated headline.
 pub(super) fn repeated_headings(blocks: &mut [Block]) {
     let mut headings = HashMap::<String, usize>::new();
     for b in blocks.iter().filter(|b| b.kind.ends_with("_title")) {
         *headings.entry(b.text.clone()).or_default() += 1;
     }
     for b in blocks {
-        if b.kind == "chart" {
-            for line in &mut b.lines {
-                let Some((name, unit)) = line.text.split_once(' ') else {
-                    continue;
-                };
-                if !b.text.lines().any(|r| {
-                    r.split_once('\t')
-                        .is_some_and(|(label, _)| label == line.text)
-                }) || name.chars().count() < 2
-                    || unit.chars().count() != 2
-                    || !unit.chars().all(|c| matches!(c, '가'..='힣'))
-                {
-                    continue;
-                }
-                let mut candidates = headings.iter().filter(|(title, n)| {
-                    **n >= 2
-                        && title.split_once(' ').is_some_and(|(prefix, suffix)| {
-                            prefix == name
-                                && suffix.chars().count() == 2
-                                && suffix.chars().all(|c| matches!(c, '가'..='힣'))
-                        })
-                });
-                if let Some((title, _)) = candidates.next()
-                    && candidates.next().is_none()
-                    && !headings.contains_key(&line.text)
-                {
-                    b.text = b
-                        .text
-                        .lines()
-                        .map(|row| match row.split_once('\t') {
-                            Some((label, value)) if label == line.text => {
-                                format!("{title}\t{value}")
-                            }
-                            _ => row.to_owned(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    b.markdown = b
-                        .markdown
-                        .replace(&format!("| {} |", line.text), &format!("| {title} |"));
-                    line.text = title.clone();
-                }
-            }
-        } else if b.kind == "text"
+        if b.kind == "text"
             && b.lines.len() == 1
             && let Some(body) = b.text.strip_prefix("• ")
             && body.chars().count() >= 14
+            && !headings.contains_key(body)
         {
-            // Restore a single Han character in a verbatim repeated headline.
-            for title in headings
-                .keys()
-                .filter(|t| t.chars().count() == body.chars().count())
-            {
-                let mut diff = body.chars().zip(title.chars()).filter(|(a, b)| a != b);
-                if matches!(diff.next(), Some(('가'..='힣', '一'..='龥'))) && diff.next().is_none()
-                {
-                    b.lines[0].text = format!("• {title}");
-                    update_text(b);
-                    break;
+            let len = body.chars().count();
+            let mut candidates = headings.iter().filter(|(title, count)| {
+                if **count < 2 || title.chars().count() != len {
+                    return false;
                 }
+                let mut diff = body.chars().zip(title.chars()).filter(|(a, b)| a != b);
+                matches!(diff.next(), Some(('가'..='힣', '一'..='龥'))) && diff.next().is_none()
+            });
+            if let Some((title, _)) = candidates.next()
+                && candidates.next().is_none()
+            {
+                trace_correction("repeated_headings", b.quad);
+                b.lines[0].text = format!("• {title}");
+                update_text(b);
             }
         }
     }
@@ -427,6 +393,49 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn block(kind: &str, text: &str) -> Block {
+        let quad = Quad::rect(0., 0., 100., 20.);
+        Block {
+            kind: kind.into(),
+            quad,
+            layout_score: None,
+            text: text.into(),
+            markdown: text.into(),
+            lines: structure::estimate_lines(text, quad),
+            table: None,
+            bars: vec![],
+        }
+    }
+
+    #[test]
+    fn repeated_titles_do_not_override_distinct_chart_labels() {
+        let title = block("doc_title", "서울 수출");
+        let mut chart = block("chart", "서울 수입");
+        chart.text = "서울 수입\t10".into();
+        chart.markdown = "| 서울 수입 | 10 |".into();
+        let mut blocks = [title.clone(), title, chart];
+        repeated_headings(&mut blocks);
+        assert_eq!(blocks[2].text, "서울 수입\t10");
+        assert_eq!(blocks[2].lines[0].text, "서울 수입");
+        assert_eq!(blocks[2].markdown, "| 서울 수입 | 10 |");
+    }
+
+    #[test]
+    fn headline_correction_requires_a_unique_repeated_target() {
+        let bullet = block("text", "• 한 기업의 국내 시장 점유율 변화");
+        let a = block("doc_title", "韓 기업의 국내 시장 점유율 변화");
+        let b = block("doc_title", "一 기업의 국내 시장 점유율 변화");
+        let mut blocks = vec![bullet.clone(), a.clone()];
+        repeated_headings(&mut blocks);
+        assert_eq!(blocks[0].text, bullet.text);
+        blocks.extend([a, b.clone(), b]);
+        repeated_headings(&mut blocks);
+        assert_eq!(blocks[0].text, bullet.text);
+        blocks.truncate(3);
+        repeated_headings(&mut blocks);
+        assert_eq!(blocks[0].text, "• 韓 기업의 국내 시장 점유율 변화");
+    }
+
     #[test]
     fn adjacent_tables_win_only_when_complete() {
         let table = |x, w, raw: &str| {

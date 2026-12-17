@@ -59,7 +59,7 @@ pub struct Generation {
 
 impl Recognizer {
     pub fn new(assets: &Assets, device: Device, spotting: bool, control: &Control) -> Result<Self> {
-        assets.verify(control)?;
+        assets.verify_for_load(control)?;
         let api = Api::global(&assets.runtime())?;
         if device != Device::Cpu {
             let result = api

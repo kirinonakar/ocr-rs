@@ -55,6 +55,19 @@ pub fn save(
     overwrite: bool,
     control: &Control,
 ) -> Result<PathBuf> {
+    save_with_json(doc, format, destination, overwrite, control, doc)
+}
+
+/// Batch recovery wraps Document with skipped-page and cancellation metadata.
+/// Keep the same atomic write, source protection and cancellation checks.
+pub(crate) fn save_with_json(
+    doc: &Document,
+    format: Format,
+    destination: &Path,
+    overwrite: bool,
+    control: &Control,
+    json: &impl Serialize,
+) -> Result<PathBuf> {
     control.check()?;
     let target = std::path::absolute(destination)?;
     ensure!(
@@ -82,7 +95,7 @@ pub fn save(
         match format {
             Format::Md => writeln!(out, "{}", doc.markdown())?,
             Format::Txt => writeln!(out, "{}", doc.text())?,
-            Format::Json => serde_json::to_writer_pretty(&mut out, doc)?,
+            Format::Json => serde_json::to_writer_pretty(&mut out, json)?,
             Format::Html => html::write(doc, &mut out, control)?,
             Format::Pdf => pdf::write(doc, &Source::for_document(doc)?, &mut out, control)?,
         }

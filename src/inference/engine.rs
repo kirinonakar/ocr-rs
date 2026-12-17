@@ -590,12 +590,14 @@ impl Engine {
                 );
                 if table {
                     if let Some(grid) = structure::receipt(&labels, region.quad, &text) {
+                        super::refine::trace_correction("receipt", region.quad);
                         text = grid.text;
                         markdown = grid.markdown;
                         lines = grid.lines;
                         structure = grid.table;
                     }
                 } else if let Some(grid) = structure::chart_values(&labels, region.quad, &text) {
+                    super::refine::trace_correction("chart_values", region.quad);
                     text = grid.text;
                     markdown = grid.markdown;
                 }

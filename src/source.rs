@@ -459,14 +459,9 @@ pub(crate) fn pixel_to_pdf(page: &PdfPage<'_>, dpi: u32) -> Result<Affine> {
     )
 }
 
-fn render_pdf(page: &PdfPage<'_>, dpi: u32) -> Result<RgbImage> {
-    let factor = scale(page, dpi)?;
-    let config = PixmapSettings {
-        x_scale: factor,
-        y_scale: factor,
-        bg_color: WHITE,
-    };
-    let settings = InterpreterSettings {
+/// Use identical fallback glyph outlines for rendering and text masking.
+pub(crate) fn pdf_interpreter_settings() -> InterpreterSettings {
+    InterpreterSettings {
         font_resolver: Arc::new(|query| match query {
             FontQuery::Standard(s) => Some(s.get_font_data()),
             FontQuery::Fallback(f) => {
@@ -498,11 +493,20 @@ fn render_pdf(page: &PdfPage<'_>, dpi: u32) -> Result<RgbImage> {
             }
         }),
         ..Default::default()
+    }
+}
+
+fn render_pdf(page: &PdfPage<'_>, dpi: u32) -> Result<RgbImage> {
+    let factor = scale(page, dpi)?;
+    let config = PixmapSettings {
+        x_scale: factor,
+        y_scale: factor,
+        bg_color: WHITE,
     };
     let pixmap = hayro::render(
         page,
         &RenderCache::new(),
-        &settings,
+        &pdf_interpreter_settings(),
         &Default::default(),
         &config,
     );
@@ -567,7 +571,18 @@ impl Engine {
         on_page: impl Fn(&Page),
     ) -> Result<Document> {
         let numbers = select_pages(pages, source.count())?;
-        let mut result = Document {
+        let mut result = self.empty_document(source, dpi, numbers.len());
+        for number in numbers {
+            let page = self.recognize_page(source, number, dpi, skip_pdf_text, control)?;
+            on_page(&page);
+            result.pages.push(page);
+        }
+        control.check()?;
+        Ok(result)
+    }
+
+    pub(crate) fn empty_document(&self, source: &Source, dpi: u32, capacity: usize) -> Document {
+        Document {
             source: source.path.clone(),
             source_sha256: source.sha256.clone(),
             total_pages: source.count(),
@@ -575,38 +590,43 @@ impl Engine {
             model: "PaddleOCR-VL-1.8",
             backend: self.backend().to_owned(),
             translated: None,
-            pages: Vec::with_capacity(numbers.len()),
-        };
-        for number in numbers {
-            control.check()?;
-            control.status(message!(
-                "{number}/{}쪽 불러오는 중",
-                "Loading page {number} of {}",
-                source.count()
-            ));
-            let mut image = source.render(number, dpi)?;
-            let glyphs = if let Some((pdf, page_number)) = source.pdf_page(number) {
-                let page = &pdf.pages()[page_number - 1];
-                let glyphs =
-                    crate::pdf_text::Glyphs::read(page, pixel_to_pdf(page, dpi)?.inverse(), &image);
-                if skip_pdf_text {
-                    glyphs.mask(&mut image);
-                }
-                Some(glyphs)
-            } else {
-                None
-            };
-            let mut page = self
-                .recognize(&image, number, control)
-                .with_context(|| message!("{number}쪽 인식 실패", "OCR failed on page {number}"))?;
-            if !skip_pdf_text && let Some(glyphs) = glyphs {
-                glyphs.restore(&mut page);
-            }
-            on_page(&page);
-            result.pages.push(page);
+            pages: Vec::with_capacity(capacity),
         }
+    }
+
+    pub(crate) fn recognize_page(
+        &mut self,
+        source: &Source,
+        number: usize,
+        dpi: u32,
+        skip_pdf_text: bool,
+        control: &Control,
+    ) -> Result<Page> {
         control.check()?;
-        Ok(result)
+        control.status(message!(
+            "{number}/{}쪽 불러오는 중",
+            "Loading page {number} of {}",
+            source.count()
+        ));
+        let mut image = source.render(number, dpi)?;
+        let glyphs = if let Some((pdf, page_number)) = source.pdf_page(number) {
+            let page = &pdf.pages()[page_number - 1];
+            let glyphs =
+                crate::pdf_text::Glyphs::read(page, pixel_to_pdf(page, dpi)?.inverse(), &image);
+            if skip_pdf_text {
+                glyphs.mask(&mut image);
+            }
+            Some(glyphs)
+        } else {
+            None
+        };
+        let mut page = self
+            .recognize(&image, number, control)
+            .with_context(|| message!("{number}쪽 인식 실패", "OCR failed on page {number}"))?;
+        if !skip_pdf_text && let Some(glyphs) = glyphs {
+            glyphs.restore(&mut page);
+        }
+        Ok(page)
     }
 }
 

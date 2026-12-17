@@ -153,11 +153,15 @@ struct Cell<'a> {
 // A receipt may be encoded as one cell per column, losing entire prices.
 // Recover only when a header and repeated price/quantity/amount rows agree.
 pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
+    static PRICE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9]{1,3}(?:,[0-9]{3})+$").unwrap());
     let compact = |s: &str| s.split_whitespace().collect::<String>();
-    let start = labels.iter().position(|l| compact(&l.text) == "상품명")?;
-    let labels = &labels[start..];
+    // Do not discard a preamble by treating a header inside the block as its start.
     let header = labels.get(..3)?;
-    if compact(&header[1].text) != "단가수량" || compact(&header[2].text) != "금액" {
+    if compact(&header[0].text) != "상품명"
+        || compact(&header[1].text) != "단가수량"
+        || compact(&header[2].text) != "금액"
+    {
         return None;
     }
     let mut rows = Vec::<Vec<&Line>>::new();
@@ -181,9 +185,9 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
         let mut cells = [""; 4];
         match row.as_slice() {
             [a, b, c, d]
-                if b.text.contains(',')
+                if PRICE.is_match(&b.text)
                     && c.text.parse::<u32>().is_ok()
-                    && d.text.contains(',') =>
+                    && PRICE.is_match(&d.text) =>
             {
                 items += 1;
                 missing |= text.matches(&b.text).count() < 2 && b.text == d.text;
@@ -205,15 +209,15 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
             return None;
         }
         source.push('\n');
-        let row = cells.join("|");
+        let won;
         if compact(cells[0]) == "합계"
-            && cells[3].starts_with('W')
-            && cells[3][1..].replace(',', "").parse::<u64>().is_ok()
+            && let Some(amount) = cells[3].strip_prefix('W')
+            && (PRICE.is_match(amount) || amount.parse::<u64>().is_ok())
         {
-            source.push_str(&row.replace("|W", "|₩"));
-        } else {
-            source.push_str(&row);
+            won = format!("₩{amount}");
+            cells[3] = &won;
         }
+        source.push_str(&cells.join("|"));
     }
     if items < 2 || !missing {
         return None;
@@ -224,9 +228,17 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
 // Retain printed units when chart reconstruction drops them or invents
 // an axis. Require one left label and one right value on each measured row.
 pub(super) fn chart_values(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid> {
-    if labels.len() < 4 || !labels.len().is_multiple_of(2) {
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?) *([가-힣]+(?: +[가-힣]+)*)$").unwrap()
+    });
+    if labels.len() < 4
+        || !labels.len().is_multiple_of(2)
+        || text.lines().count() > labels.len() / 2
+    {
         return None;
     }
+    let mut rows = text.contains('\t').then(|| text.lines());
+    let mut unit = None;
     let mut source = Vec::new();
     let mut lost = 0;
     for [a, b] in labels.as_chunks::<2>().0 {
@@ -234,12 +246,24 @@ pub(super) fn chart_values(labels: &[Line], bounds: Quad, text: &str) -> Option<
         let [u, v] = b.quad.point(0.5, 0.5);
         if x >= u
             || (y - v).abs() > a.quad.dimensions().1 * 0.5
-            || !b.text.starts_with(|c: char| c.is_ascii_digit())
-            || !b.text.chars().any(|c| matches!(c, '가'..='힣'))
-            || a.text.contains(['|', '<', '\n'])
-            || b.text.contains(['|', '<', '\n'])
+            || a.text.contains(['|', '<', '\n', '\t'])
         {
             return None;
+        }
+        let (_, [number, suffix]) = VALUE.captures(&b.text)?.extract();
+        if unit
+            .replace(suffix)
+            .is_some_and(|previous| previous != suffix)
+        {
+            return None;
+        }
+        // A structured chart may contain more series or different values.
+        // Only restore missing units when the row labels and numbers agree.
+        if let Some(rows) = &mut rows {
+            let (label, value) = rows.next()?.split_once('\t')?;
+            if label != a.text || (value != number && value != b.text) {
+                return None;
+            }
         }
         lost += usize::from(!text.contains(&b.text));
         source.push(format!("{}|{}", a.text, b.text));
@@ -418,6 +442,20 @@ mod tests {
         assert!(recovered.text.contains("B\t18,000\t1\t18,000"));
         assert!(recovered.text.contains("₩38,000"));
         assert!(receipt(&labels, BOUNDS, &recovered.text).is_none());
+        let mut prefixed = estimate_lines("주문번호 123", BOUNDS);
+        prefixed.extend(labels);
+        assert!(receipt(&prefixed, BOUNDS, "").is_none());
+        let labels = grid(
+            "상품명|단가 수량|금액\nA|red,blue|1|red,blue\nB|18,000|1|18,000",
+            BOUNDS,
+            true,
+        )
+        .unwrap()
+        .lines;
+        assert!(receipt(&labels, BOUNDS, "").is_none());
+    }
+    #[test]
+    fn chart_recovery_requires_consistent_units_and_preserves_existing_series() {
         let labels = grid("A|12억 달러\nB|13억 달러", BOUNDS, true)
             .unwrap()
             .lines;
@@ -425,6 +463,11 @@ mod tests {
             chart_values(&labels, BOUNDS, "kg").unwrap().text,
             "A\t12억 달러\nB\t13억 달러"
         );
+        assert!(chart_values(&labels, BOUNDS, "A\t12\nB\t13").is_some());
+        assert!(chart_values(&labels, BOUNDS, "A\t12\t2\nB\t13\t5").is_none());
+        assert!(chart_values(&labels, BOUNDS, "A\t12\nB\t15").is_none());
+        let mixed = grid("A|12억 달러\nB|13억 원", BOUNDS, true).unwrap().lines;
+        assert!(chart_values(&mixed, BOUNDS, "kg").is_none());
     }
     #[test]
     fn restore_spaces_only_if_characters_match() {

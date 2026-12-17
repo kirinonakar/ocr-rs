@@ -41,7 +41,12 @@ enum Command {
 #[derive(Subcommand)]
 enum ModelAction {
     Status,
-    Download,
+    #[command(about = format!("Download OCR, native runtimes and Hy-MT3 ({:.2} GB)", Assets::download_bytes() as f64 / 1e9))]
+    Download {
+        #[arg(long, help = format!("Skip Hy-MT3; install OCR and native runtimes only ({:.2} GB)", Assets::ocr_download_bytes() as f64 / 1e9))]
+        ocr_only: bool,
+    },
+    /// Check SHA-256 of all required assets and the translator if installed
     Verify,
 }
 
@@ -70,14 +75,18 @@ fn run() -> Result<()> {
         Command::Batch(options) => options.run(&assets, &control, true)?,
         Command::Models { action } => {
             match action {
-                ModelAction::Download => assets.install(&control)?,
+                ModelAction::Download { ocr_only: true } => assets.install_ocr(&control)?,
+                ModelAction::Download { ocr_only: false } => assets.install(&control)?,
                 ModelAction::Verify => assets.verify(&control)?,
                 ModelAction::Status => {}
             }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "directory":assets.root, "ready":assets.ready(), "files":assets.status()
+                    "directory":assets.root, "ready":assets.ready(), "files":assets.status(),
+                    "translator_ready":assets.translator_ready(),
+                    "download_bytes":Assets::download_bytes(),
+                    "ocr_download_bytes":Assets::ocr_download_bytes()
                 }))?
             );
         }

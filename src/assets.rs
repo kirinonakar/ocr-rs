@@ -1,4 +1,6 @@
 //! Pinned upstream weights and runtime packages. Never execute an installer.
+mod verification;
+
 use crate::Control;
 use crate::locale::tr;
 use crate::message;
@@ -18,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
+use verification::Check;
 use zip::ZipArchive;
 
 pub const LAYOUT: &str = "PP-DocLayoutV4.onnx";
@@ -60,6 +63,10 @@ impl Package {
 static PACKAGES: LazyLock<Vec<Package>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("assets.json")).expect("embedded asset list")
 });
+
+fn packages(ocr_only: bool) -> impl Iterator<Item = &'static Package> + Clone {
+    PACKAGES.iter().filter(move |p| !ocr_only || !p.optional)
+}
 
 #[derive(Serialize, Debug)]
 pub struct FileStatus {
@@ -129,7 +136,11 @@ impl Assets {
     }
 
     pub fn download_bytes() -> u64 {
-        PACKAGES.iter().map(|p| p.file.size).sum()
+        packages(false).map(|p| p.file.size).sum()
+    }
+
+    pub fn ocr_download_bytes() -> u64 {
+        packages(true).map(|p| p.file.size).sum()
     }
 
     pub fn status(&self) -> Vec<FileStatus> {
@@ -146,13 +157,10 @@ impl Assets {
 
     pub fn ready(&self) -> bool {
         let runtime = self.runtime();
-        PACKAGES
-            .iter()
-            .filter(|p| !p.optional)
-            .all(|p| p.ready(&self.root, &runtime))
+        packages(true).all(|p| p.ready(&self.root, &runtime))
     }
 
-    /// The translation model is checked only when a translation is requested.
+    /// Cheap preflight; the model is validated separately before loading.
     pub fn translator_ready(&self) -> bool {
         PACKAGES
             .iter()
@@ -161,45 +169,75 @@ impl Assets {
     }
 
     pub fn verify_translator(&self, control: &Control) -> Result<()> {
+        self.check_translator(control, Check::Full)
+    }
+
+    pub(crate) fn verify_translator_for_load(&self, control: &Control) -> Result<()> {
+        self.check_translator(control, Check::Load)
+    }
+
+    fn check_translator(&self, control: &Control, check: Check) -> Result<()> {
         let p = PACKAGES
             .iter()
             .find(|p| p.file.name == TRANSLATOR)
             .context("translation model entry")?;
-        control.status(message!("검증 중 · {}", "Verifying · {}", p.file.name));
-        ensure!(
-            p.file.valid(&self.root, control)?,
-            message!(
-                "{} 누락 또는 손상. 모델 다운로드를 실행하세요 (ocr-rs-cli models download)",
-                "{} is missing or damaged. Download models with ocr-rs-cli models download.",
-                p.file.name
-            )
-        );
+        self.check_package(p, control, check)
+    }
+
+    /// Explicit verification never relies on the cache. An OCR-only installation
+    /// is valid, but a present, damaged translator must still be reported.
+    pub fn verify(&self, control: &Control) -> Result<()> {
+        for p in PACKAGES.iter() {
+            if p.optional
+                && self
+                    .root
+                    .join(&p.file.name)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            self.check_package(p, control, Check::Full)?;
+        }
         Ok(())
     }
 
-    pub fn verify(&self, control: &Control) -> Result<()> {
-        for p in PACKAGES.iter().filter(|p| !p.optional) {
-            let (base, files) = if p.extract.is_empty() {
-                (self.root.clone(), std::slice::from_ref(&p.file))
-            } else {
-                (self.runtime(), p.extract.as_slice())
-            };
-            control.status(message!("검증 중 · {}", "Verifying · {}", p.file.name));
-            for entry in files {
-                ensure!(
-                    entry.valid(&base, control)?,
-                    message!(
-                        "{} 누락 또는 손상. 모델 다운로드를 실행하세요 (ocr-rs-cli models download)",
-                        "{} is missing or damaged. Download models with ocr-rs-cli models download.",
-                        entry.name
-                    )
-                );
-            }
+    pub(crate) fn verify_for_load(&self, control: &Control) -> Result<()> {
+        for p in packages(true) {
+            self.check_package(p, control, Check::Load)?;
+        }
+        Ok(())
+    }
+
+    fn check_package(&self, p: &Package, control: &Control, check: Check) -> Result<()> {
+        let (base, files) = if p.extract.is_empty() {
+            (self.root.clone(), std::slice::from_ref(&p.file))
+        } else {
+            (self.runtime(), p.extract.as_slice())
+        };
+        control.status(message!("검증 중 · {}", "Verifying · {}", p.file.name));
+        for entry in files {
+            ensure!(
+                entry.valid(&base, control, check)?,
+                message!(
+                    "{} 누락 또는 손상. 모델 다운로드를 실행하세요 (ocr-rs-cli models download)",
+                    "{} is missing or damaged. Download models with ocr-rs-cli models download.",
+                    entry.name
+                )
+            );
         }
         Ok(())
     }
 
     pub fn install(&self, control: &Control) -> Result<()> {
+        self.install_selected(control, false)
+    }
+
+    pub fn install_ocr(&self, control: &Control) -> Result<()> {
+        self.install_selected(control, true)
+    }
+
+    fn install_selected(&self, control: &Control, ocr_only: bool) -> Result<()> {
         fs::create_dir_all(self.runtime())?;
         let lock = OpenOptions::new()
             .create(true)
@@ -216,24 +254,27 @@ impl Assets {
             .timeout(Duration::from_secs(3600))
             .user_agent(concat!("ocr-rs/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        for (index, p) in PACKAGES.iter().enumerate() {
+        let selected = packages(ocr_only);
+        let count = selected.clone().count();
+        for (index, p) in selected.enumerate() {
             control.check()?;
             control.status(message!(
                 "설치 {}/{} · {}",
                 "Installing {}/{} · {}",
                 index + 1,
-                PACKAGES.len(),
+                count,
                 p.file.name
             ));
             if !p.extract.is_empty()
-                && p.extract
-                    .iter()
-                    .all(|e| e.valid(&self.runtime(), control).unwrap_or(false))
+                && p.extract.iter().all(|e| {
+                    e.valid(&self.runtime(), control, Check::Full)
+                        .unwrap_or(false)
+                })
             {
                 continue;
             }
             let path = self.root.join(&p.file.name);
-            if !p.file.valid(&self.root, control)? {
+            if !p.file.valid(&self.root, control, Check::Full)? {
                 let partial = self.root.join(format!("{}.part", p.file.name));
                 for attempt in 1..=3 {
                     control.check()?;
@@ -261,7 +302,7 @@ impl Assets {
                 let mut zip = ZipArchive::new(File::open(&path)?)?;
                 for e in &p.extract {
                     control.check()?;
-                    if e.valid(&self.runtime(), control)? {
+                    if e.valid(&self.runtime(), control, Check::Full)? {
                         continue;
                     }
                     let mut member = zip.by_name(&e.path)?;
@@ -302,13 +343,31 @@ impl Entry {
             .is_ok_and(|m| m.is_file() && m.len() == self.size)
     }
 
-    fn valid(&self, base: &Path, control: &Control) -> Result<bool> {
-        Ok(self.present(base) && hash(&base.join(&self.name), control)? == self.sha256)
+    fn valid(&self, base: &Path, control: &Control, check: Check) -> Result<bool> {
+        control.check()?;
+        if !self.present(base) {
+            return Ok(false);
+        }
+        let path = base.join(&self.name);
+        // Do not accept cache hits for executable libraries or archives.
+        if (self.name.ends_with(".gguf") || self.name.ends_with(".onnx"))
+            && let Ok(config) = Assets::config_dir()
+        {
+            let stamp = config
+                .join("verified-v1")
+                .join(&self.name)
+                .with_added_extension("sha256");
+            return verification::valid(self, &path, &stamp, control, check);
+        }
+        Ok(hash(&path, control)? == self.sha256)
     }
 }
 
 fn hash(path: &Path, control: &Control) -> Result<String> {
-    let mut file = File::open(path)?;
+    hash_file(&mut File::open(path)?, control)
+}
+
+fn hash_file(file: &mut File, control: &Control) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 1024 * 1024];
     loop {
@@ -419,6 +478,42 @@ impl Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_only_install_excludes_only_the_translator() {
+        let all: Vec<_> = packages(false).map(|p| p.file.name.as_str()).collect();
+        assert!(all.contains(&TRANSLATOR));
+        assert_eq!(
+            packages(true)
+                .map(|p| p.file.name.as_str())
+                .collect::<Vec<_>>(),
+            all.into_iter()
+                .filter(|&name| name != TRANSLATOR)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(Assets::ocr_download_bytes(), 2_152_391_765);
+        assert_eq!(Assets::download_bytes(), 4_060_920_213);
+    }
+
+    #[test]
+    #[ignore = "requires installed OCR models and native libraries"]
+    fn installed_ocr_verification_time() -> Result<()> {
+        let assets = Assets::new(None)?;
+        let control = Control::default();
+        let start = Instant::now();
+        for p in packages(true) {
+            assets.check_package(p, &control, Check::Full)?;
+        }
+        let full = start.elapsed();
+        let start = Instant::now();
+        assets.verify_for_load(&control)?;
+        eprintln!(
+            "OCR verification: full {full:?}, subsequent load {:?}",
+            start.elapsed()
+        );
+        Ok(())
+    }
+
     #[test]
     fn model_directory_is_separate_from_interface_settings() {
         let config = tempfile::tempdir().unwrap();

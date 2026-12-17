@@ -51,7 +51,7 @@ pub struct Ocr {
     /// Also copy Markdown to the clipboard
     #[arg(long)]
     clipboard: bool,
-    /// Automatically install missing models and libraries
+    /// Install missing OCR assets, plus the translation model for --translate
     #[arg(long)]
     download: bool,
     /// Replace existing result files
@@ -103,7 +103,11 @@ impl Ocr {
             )?
         };
         if self.download {
-            assets.install(control)?;
+            if self.translate.is_some() {
+                assets.install(control)?;
+            } else {
+                assets.install_ocr(control)?;
+            }
         }
         let settings = Settings {
             device: self.device,
@@ -130,20 +134,48 @@ impl Ocr {
                 jobs.len(),
                 job.path.display()
             ));
-            let doc = match job.run(&mut engine, &settings, translation.as_mut(), control, |p| {
-                for warning in &p.warnings {
-                    eprintln!("Warning · page {} · {warning}", p.number);
-                }
-            }) {
-                Ok(doc) => doc,
+            let outcome = match job.run_recovering(
+                &mut engine,
+                &settings,
+                translation.as_mut(),
+                control,
+                |_| {},
+            ) {
+                Ok(outcome) => outcome,
                 Err(e) => {
+                    eprintln!("{} · {e:#}", job.path.display());
                     control.check()?;
                     failures += 1;
-                    eprintln!("{} · {e:#}", job.path.display());
                     continue;
                 }
             };
-            if self.clipboard {
+            let doc = &outcome.doc;
+            // Translation can add warnings after the per-page OCR callback.
+            // These diagnostics matter even with --quiet.
+            for page in &doc.pages {
+                for warning in &page.warnings {
+                    eprintln!("Warning · page {} · {warning}", page.number);
+                }
+            }
+            if outcome.partial() {
+                failures += 1;
+                eprintln!(
+                    "Partial result · {} · {} pages processed",
+                    job.path.display(),
+                    doc.pages.len()
+                );
+                for failure in &outcome.failed_pages {
+                    eprintln!(
+                        "Warning · skipped page {} · {}",
+                        failure.page, failure.error
+                    );
+                }
+                if let Some(error) = &outcome.translation_error {
+                    eprintln!("Warning · translation failed, kept original OCR · {error}");
+                } else if settings.translate.is_some() && doc.translated.is_none() {
+                    eprintln!("Warning · translation skipped, kept original OCR");
+                }
+            } else if self.clipboard {
                 clipboard.push(doc.markdown());
             }
             if stdout {
@@ -151,22 +183,25 @@ impl Ocr {
                     Format::Txt => writeln!(out, "{}", doc.text())?,
                     Format::Md => writeln!(out, "{}", doc.markdown())?,
                     Format::Json => {
-                        serde_json::to_writer_pretty(&mut out, &doc)?;
+                        serde_json::to_writer_pretty(&mut out, &outcome)?;
                         writeln!(out)?;
                     }
                     _ => unreachable!(),
                 }
             } else {
-                for (_, path) in &job.targets {
+                for path in &outcome.outputs {
                     writeln!(out, "{}", path.display())?;
                 }
             }
+            // Flush completed pages and paths before reporting cancellation.
+            out.flush()?;
+            control.check()?;
         }
         if !clipboard.is_empty() {
             export::copy_text(&clipboard.join("\n\n---\n\n"))?;
         }
         if failures > 0 {
-            bail!("{} of {} failed", failures, jobs.len());
+            bail!("{} of {} failed or incomplete", failures, jobs.len());
         }
         Ok(())
     }

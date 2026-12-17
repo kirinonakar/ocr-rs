@@ -138,7 +138,7 @@ impl Generation {
 
 impl Translator {
     fn new(assets: &Assets, device: Device, control: &Control) -> Result<Self> {
-        assets.verify_translator(control)?;
+        assets.verify_translator_for_load(control)?;
         let api = Api::global(&assets.runtime())?;
         if device != Device::Cpu {
             let result = api

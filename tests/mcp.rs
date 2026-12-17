@@ -13,7 +13,14 @@ struct Client {
 }
 impl Client {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ocr-rs-cli"))
+        Self::with_model_dir(None)
+    }
+    fn with_model_dir(model_dir: Option<&std::path::Path>) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocr-rs-cli"));
+        if let Some(dir) = model_dir {
+            cmd.arg("--model-dir").arg(dir);
+        }
+        let mut child = cmd
             .args(["mcp", "--allow-root", "."])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -92,6 +99,17 @@ fn handshake_list_status_and_allow_root() {
         names,
         ["models_status", "models_download", "ocr", "ocr_batch"]
     );
+    let download = &tools["tools"][1];
+    assert_eq!(
+        download["inputSchema"]["properties"]["ocr_only"]["default"],
+        false
+    );
+    for tool in &tools["tools"].as_array().unwrap()[2..] {
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["translate"]["type"], "string");
+        assert!(properties["translate"].get("default").is_none());
+        assert_eq!(properties["max_chars"]["default"], 32_000);
+    }
     let status = client.request(
         3,
         "tools/call",
@@ -101,6 +119,15 @@ fn handshake_list_status_and_allow_root() {
         status["structuredContent"]["ready"].is_boolean(),
         "{status}"
     );
+    let data = &status["structuredContent"];
+    assert!(data["translator_ready"].is_boolean());
+    let all = data["download_bytes"].as_u64().unwrap();
+    let ocr = data["ocr_download_bytes"].as_u64().unwrap();
+    assert!(ocr > 0 && ocr < all);
+    for bytes in [all, ocr] {
+        let size = format!("{:.2} GB", bytes as f64 / 1e9);
+        assert!(download["description"].as_str().unwrap().contains(&size));
+    }
     let bad = client.request(
         4,
         "tools/call",
@@ -114,6 +141,29 @@ fn handshake_list_status_and_allow_root() {
             .contains("Path is outside the allowed folders"),
         "{bad}"
     );
+}
+
+#[test]
+fn rejects_oversized_limit_and_missing_translator_before_loading_ocr() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let path = dir.path().join("empty.png");
+    std::fs::write(&path, b"").unwrap();
+    let mut client = Client::with_model_dir(Some(dir.path()));
+    client.handshake();
+    for (id, args, message) in [
+        (2, json!({"path":path, "max_chars":1_000_001}), "max_chars"),
+        (3, json!({"path":path, "translate":"Korean"}), "Hy-MT3"),
+    ] {
+        let response = client.request(id, "tools/call", json!({"name":"ocr","arguments":args}));
+        assert_eq!(response["isError"], true, "{response}");
+        assert!(
+            response["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{response}"
+        );
+    }
 }
 
 #[test]
@@ -141,4 +191,20 @@ fn native_mcp_single_and_batch() {
             .unwrap()
             .contains("Busan")
     );
+    let mut args =
+        json!({"path":"tmp/fixtures/한글 日本語.png","max_chars":1,"include_boxes":true});
+    let limited = client.request(4, "tools/call", json!({"name":"ocr","arguments":args}));
+    assert_eq!(limited["isError"], true, "{limited}");
+    assert_eq!(limited["structuredContent"]["inline_omitted"], true);
+    assert_eq!(limited["structuredContent"]["files"], json!([]));
+    args["output_dir"] = json!(out.path());
+    args["formats"] = json!(["json"]);
+    let saved = client.request(5, "tools/call", json!({"name":"ocr","arguments":args}));
+    assert_eq!(saved["isError"], false, "{saved}");
+    let result = &saved["structuredContent"];
+    assert_eq!(result["inline_omitted"], true);
+    assert!(result.get("markdown").is_none() && result.get("pages").is_none());
+    let file = result["files"][0].as_str().unwrap();
+    let json: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(json["pages"][0]["blocks"][0]["lines"].is_array());
 }

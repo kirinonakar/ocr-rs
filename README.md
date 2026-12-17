@@ -27,7 +27,7 @@ Keep `ocr-rs.exe` and `ocr-rs-cli.exe` together when distributing them. Install 
 
 ## Desktop workflow
 
-1. Open **Models**. Choose a model folder if needed and download approximately 3.8 GB, which includes the optional 1.8 GB Hy-MT3 translation model. OCR alone needs about 2 GB. Downloads resume from partial files and are checked against the SHA-256 hashes in [src/assets.json](src/assets.json). Changing the folder leaves the old files in place.
+1. Open **Models**. Choose a model folder if needed and download approximately 4.06 GB, which includes the optional 1.91 GB Hy-MT3 translation model. The OCR models and runtime downloads alone total about 2.15 GB (decimal). Downloads resume from partial files and are checked against the SHA-256 hashes in [src/assets.json](src/assets.json). Changing the folder leaves the old files in place.
 2. Open PDFs, images or ZIP archives, drop files on the window, or add a folder and its subfolders. Supported documents inside an archive are extracted and recognized together. The app loads installed models in the background at startup. **Ready** appears when loading finishes. The model stays resident until the app closes or you change the device or model folder.
 3. Select **Auto layout** for mixed content. Other modes apply one recognition task to the entire page. Auto device selection tries Vulkan and falls back to CPU. PP-DocLayoutV4 and PP-OCRv6 use ONNX Runtime on CPU. Text-line detection runs concurrently with layout analysis and recognition. On Vulkan, auto mode decodes up to four regions concurrently and refills available slots. Set `OCR_RS_SERIAL=1` before starting the app to use a single decoder slot.
 4. Run OCR. Compare the original on the left with **HTML** on the right. Switch to **MD** for rendered Markdown and LaTeX, or **Blocks** to inspect and copy individual regions. Box options include lines, regions and estimated character positions.
@@ -49,7 +49,7 @@ Open settings with Ctrl+, to change English/Korean UI and light/dark appearance.
 ```powershell
 $ocr = '.\target\release\ocr-rs-cli.exe'
 & $ocr models status
-& $ocr models download
+& $ocr models download --ocr-only # omit --ocr-only to include translation
 & $ocr models verify
 & $ocr ocr '.\scan.pdf' --pages '1,3-5' --dpi 180
 & $ocr ocr '.\mixed.pdf' --skip-pdf-text -o '.\searchable.pdf'
@@ -59,7 +59,7 @@ $ocr = '.\target\release\ocr-rs-cli.exe'
 & $ocr ocr --help
 ```
 
-The model location is resolved from `--model-dir`, then `OCR_RS_HOME`, then the folder selected in the app, defaulting to `%LOCALAPPDATA%\ocr-rs`. Use `--download` to install missing assets before a job. `--translate [LANGUAGE]` translates recognized text into a language name such as Korean or japanese, and defaults to Korean when no value is given. The translation model is verified on first use. Single-file Markdown, plain text and JSON go to stdout unless a destination is provided. Batch stdout lists output paths. Errors and progress go to stderr. A nonzero exit code can indicate partial batch failure. The repository includes a [CLI skill](skills/ocr-rs-cli/SKILL.md).
+The model location is resolved from `--model-dir`, then `OCR_RS_HOME`, then the folder selected in the app, defaulting to `%LOCALAPPDATA%\ocr-rs`. Use `--download` to install missing OCR assets before a job; it also installs the translation model if `--translate` is set. `--translate [LANGUAGE]` translates recognized text into a language name such as Korean or japanese, and defaults to Korean when no value is given. If translation is requested, the CLI checks that the model is present before recognition. The translation model is verified on first use. Single-file Markdown, plain text and JSON go to stdout unless a destination is provided. Batch stdout lists output paths. Errors and progress go to stderr. If a page fails, CLI OCR continues with the remaining pages. If cancelled, it keeps pages already completed. Partial file results have a separate name such as scan.partial.ocr.pdf and do not overwrite earlier results. A partial CLI run exits nonzero even when it saves usable output. Inspect stderr and JSON diagnostics. The repository includes a [CLI skill](skills/ocr-rs-cli/SKILL.md).
 
 | Format | Contents |
 | --- | --- |
@@ -71,7 +71,7 @@ The model location is resolved from `--model-dir`, then `OCR_RS_HOME`, then the 
 
 The desktop app additionally saves the current page as PNG. CLI formats do not include PNG.
 
-Inputs include PDF, PNG, JPEG, WebP, AVIF, BMP, TIFF, GIF and ZIP archives, whose supported members are extracted and processed together. For multi-frame images the first frame is used. Encrypted PDFs open in the desktop app, which asks for the password when it is needed. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ.
+Inputs include PDF, PNG, JPEG, WebP, AVIF, BMP, TIFF, GIF and ZIP archives, whose supported members are extracted and processed together. For multi-frame images the first frame is used. Encrypted PDFs open in the desktop app, which asks for the password when it is needed. Treat OCR as a transcription to review, especially small punctuation, rotated text and complex formulas. Chart values can be exported as tables. Only supported solid bars are reconstructed as shapes. Native previews and browser fonts may differ. Set OCR_RS_TRACE=1 to diagnose automatic corrections. This can log recognized text, so avoid sharing traces from private documents.
 
 ## MCP
 
@@ -88,7 +88,7 @@ Copy JSON or Codex TOML from settings, or configure a stdio server manually. Use
 }
 ```
 
-The server exposes `models_status`, `models_download`, `ocr` and `ocr_batch`. Use `path` for a single input or `paths` for a batch. Set `skip_pdf_text` to true to exclude existing visible PDF text. Set `include_boxes` for geometry. Set `translate` to a language name such as Korean to translate recognized text; Hy-MT3 loads on first use. Specify `output_dir` and `formats` for file exports. Allow enough time for model initialization and long documents.
+The server exposes `models_status`, `models_download`, `ocr` and `ocr_batch`. Use `path` for a single input or `paths` for a batch. Set `skip_pdf_text` to true to exclude existing visible PDF text. Set `include_boxes` for geometry. Set `translate` to a language name such as Korean to translate recognized text; Hy-MT3 loads on first use. Specify `output_dir` and `formats` for file exports. Omit `translate` for OCR only. Pass `{"ocr_only":true}` to `models_download` to skip the translation model. OCR tools share a `max_chars` inline result budget across the request (32,000 Unicode characters by default). For long documents, set `output_dir` and request the formats you need; oversized text and geometry are omitted from the reply, and the saved paths are returned. Without an output directory, an oversized result is reported as an error. Request JSON output for full boxes and warnings. Loaded models are released after five minutes without a tool request. If you cancel an OCR request with output_dir set, check that directory for partial files; a cancelled client may not receive the paths.
 
 ## Tests
 

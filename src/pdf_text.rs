@@ -65,7 +65,7 @@ impl Glyphs {
             target,
             &InterpreterCache::new(),
             page.xref(),
-            InterpreterSettings::default(),
+            crate::source::pdf_interpreter_settings(),
         );
         interpret_page(page, &mut ctx, &mut glyphs);
         glyphs
@@ -119,6 +119,7 @@ impl Glyphs {
                 glyphs.dedup_by(|a, b| a == b);
                 let native: Vec<_> = glyphs.iter().map(|g| g.1).collect();
                 if question && let Some(prompt) = native_question(&native) {
+                    crate::inference::refine::trace_correction("native_question", line.quad);
                     line.text = prompt;
                     let rect = glyphs
                         .iter()
@@ -279,4 +280,79 @@ fn repairs_enclosed_markers_only() {
         restore_symbols("① 는 문서에서 ㉠", &native).unwrap(),
         "① ⓐ는 문서에서 ㉠"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn masks_unembedded_cjk() -> anyhow::Result<()> {
+    use image::GenericImageView;
+    use lopdf::{Document as Pdf, Object, Stream, dictionary};
+
+    let Some(windows) = std::env::var_os("WINDIR") else {
+        return Ok(());
+    };
+    let fonts = std::path::PathBuf::from(windows).join("Fonts");
+    if !fonts.join("malgun.ttf").is_file() || !fonts.join("YuGothR.ttc").is_file() {
+        return Ok(());
+    }
+
+    // Use non-embedded Type 0 fonts so the raster and mask must both resolve
+    // the same fallback outlines for 한글 and 日本.
+    let mut pdf = Pdf::with_version("1.7");
+    let mut font = |name: &str, ordering: &str, encoding: &str| {
+        let cid = pdf.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => name,
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal("Adobe"),
+                "Ordering" => Object::string_literal(ordering), "Supplement" => 1,
+            },
+        });
+        pdf.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => name,
+            "Encoding" => encoding, "DescendantFonts" => vec![Object::Reference(cid)],
+        })
+    };
+    let kr = font("MalgunGothic", "Korea1", "UniKS-UCS2-H");
+    let jp = font("YuGothic-Regular", "Japan1", "UniJIS-UCS2-H");
+    let draw = pdf.add_object(Stream::new(
+        dictionary! {},
+        b"BT /Kr 32 Tf 20 88 Td <D55CAE00> Tj ET\n\
+          BT /Jp 32 Tf 20 24 Td <65E5672C> Tj ET\n\
+          120 70 10 10 re f\n"
+            .to_vec(),
+    ));
+    let tree = pdf.new_object_id();
+    let id = pdf.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "Contents" => draw,
+        "Resources" => dictionary! { "Font" => dictionary! { "Kr" => kr, "Jp" => jp } },
+        "MediaBox" => vec![0.into(), 0.into(), 150.into(), 150.into()],
+    });
+    pdf.set_object(
+        tree,
+        dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(id)], "Count" => 1,
+        },
+    );
+    let root = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer.set("Root", root);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cjk.pdf");
+    pdf.save(&path)?;
+    let source = crate::Source::open(&path)?;
+    let mut image = source.render(1, 144)?;
+    let page = &source.pdf().unwrap().pages()[0];
+    let transform = crate::source::pixel_to_pdf(page, 144)?.inverse();
+    let glyphs = Glyphs::read(page, transform, &image);
+    let has_ink = |image: &RgbImage, y| {
+        image
+            .view(0, y, 200, 150)
+            .pixels()
+            .any(|(_, _, p)| p[0] < 128)
+    };
+    assert!(has_ink(&image, 0) && has_ink(&image, 150));
+    assert_eq!(glyphs.0.iter().map(|g| g.1).collect::<String>(), "한글日本");
+    glyphs.mask(&mut image);
+    assert!(!has_ink(&image, 0) && !has_ink(&image, 150));
+    assert!(image.get_pixel(250, 150)[0] < 128, "keep the vector square");
+    Ok(())
 }
