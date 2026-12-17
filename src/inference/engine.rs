@@ -240,40 +240,13 @@ impl Engine {
             let (mut crop, bounds) = small_crop(image, region);
             if region.kind == "vertical_text" {
                 super::geometry::clear_edge(&mut crop);
-                let mut lines = Vec::new();
-                for (x, y, r, b) in super::geometry::columns(&crop) {
-                    let (w, h) = (r - x, b - y);
-                    let margin = (w / 7).max(3);
-                    let mut strip =
-                        RgbImage::from_pixel(w + 2 * margin, h + 2 * margin, Rgb([255; 3]));
-                    imageops::replace(
-                        &mut strip,
-                        &imageops::crop_imm(&crop, x, y, w, h).to_image(),
-                        margin.into(),
-                        margin.into(),
-                    );
-                    let read = self.recognizer.generate(
-                        &strip,
-                        Mode::Text,
-                        self.max_tokens.min(256),
-                        control,
-                    )?;
-                    let text = read.text.split_whitespace().collect::<String>();
-                    if text.is_empty() || read.warning.is_some() {
-                        continue;
-                    }
-                    let (cw, ch) = (crop.width() as f32, crop.height() as f32);
-                    lines.push(crate::Line {
-                        text,
-                        quad: bounds.map(Quad::rect(
-                            x as f32 / cw,
-                            y as f32 / ch,
-                            w as f32 / cw,
-                            h as f32 / ch,
-                        )),
-                        estimated: false,
-                    });
-                }
+                let lines = read_columns(
+                    &crop,
+                    bounds,
+                    self.max_tokens,
+                    &mut page.warnings,
+                    |strip, limit| self.recognizer.generate(strip, Mode::Text, limit, control),
+                )?;
                 if !lines.is_empty() {
                     let text = lines
                         .iter()
@@ -326,21 +299,7 @@ impl Engine {
         if chart {
             super::refine::repeated_headings(&mut page.blocks);
         }
-        let mut small = Vec::new();
-        for &q in boxes {
-            if let Some(mode) = super::detector::missing_label(q, &page.blocks, chart) {
-                let mut region = Region::whole(image, mode);
-                let (w, h) = q.dimensions();
-                if h > w {
-                    region.kind = "vertical_text";
-                }
-                region.quad = q;
-                small.push(region);
-                if small.len() == 24 {
-                    break;
-                }
-            }
-        }
+        let small = missing_label_regions(image, boxes, &page.blocks, chart, control)?;
         // A photograph can contain a single small label. Read its detected
         // strip when spotting produced only detached digits.
         for block in page.blocks.iter_mut().filter(|_| chart) {
@@ -688,6 +647,85 @@ impl Engine {
     }
 }
 
+fn missing_label_regions(
+    image: &RgbImage,
+    boxes: &[Quad],
+    blocks: &[Block],
+    chart: bool,
+    control: &Control,
+) -> Result<Vec<Region>> {
+    let mut small = Vec::new();
+    for &q in boxes {
+        control.check()?;
+        if let Some(mode) = super::detector::missing_label(q, blocks, chart) {
+            let mut region = Region::whole(image, mode);
+            let (w, h) = q.dimensions();
+            if h > w {
+                region.kind = "vertical_text";
+            }
+            region.quad = q;
+            small.push(region);
+        }
+    }
+    Ok(small)
+}
+
+fn read_columns(
+    crop: &RgbImage,
+    bounds: Quad,
+    max_tokens: usize,
+    warnings: &mut Vec<String>,
+    mut generate: impl FnMut(&RgbImage, usize) -> Result<super::vl::Generation>,
+) -> Result<Vec<crate::Line>> {
+    let (cw, ch) = (crop.width() as f32, crop.height() as f32);
+    let mut lines = Vec::new();
+    for (x, y, r, b) in super::geometry::columns(crop) {
+        let (w, h) = (r - x, b - y);
+        let quad = bounds.map(Quad::rect(
+            x as f32 / cw,
+            y as f32 / ch,
+            w as f32 / cw,
+            h as f32 / ch,
+        ));
+        let column = imageops::crop_imm(crop, x, y, w, h).to_image();
+        let mut recognize = |margin: u32, limit| -> Result<super::vl::Generation> {
+            let mut strip = RgbImage::from_pixel(w + 2 * margin, h + 2 * margin, Rgb([255; 3]));
+            imageops::replace(&mut strip, &column, margin.into(), margin.into());
+            let mut read = generate(&strip, limit)?;
+            read.text.retain(|c| !c.is_whitespace());
+            if read.text.is_empty() && read.warning.is_none() {
+                read.warning = Some(tr("빈 결과", "Empty result").into());
+            }
+            Ok(read)
+        };
+        // Other recovery passes treat the entire vertical block as covered.
+        // Retry just this column with more whitespace and the full token budget.
+        let mut read = recognize((w / 7).max(3), max_tokens.min(256))?;
+        if let Some(reason) = read.warning {
+            let [left, top, ..] = quad.bounds();
+            let location = format!("vertical_text ({left:.0}, {top:.0}) · {reason}");
+            read = recognize((w / 2).max(8), max_tokens)?;
+            if let Some(retry) = read.warning {
+                warnings.push(message!(
+                    "{location} · 열 재인식 실패({retry}). 내용이 누락될 수 있습니다.",
+                    "{location} · Column retry failed ({retry}). Text may be missing."
+                ));
+                continue;
+            }
+            warnings.push(message!(
+                "{location} · 열 재인식 성공",
+                "{location} · Column recovered on retry"
+            ));
+        }
+        lines.push(crate::Line {
+            text: read.text,
+            quad,
+            estimated: false,
+        });
+    }
+    Ok(lines)
+}
+
 fn small_crop(image: &RgbImage, region: Region) -> (RgbImage, Quad) {
     let (crop, bounds) = layout::crop(image, region);
     let (w, h) = crop.dimensions();
@@ -729,4 +767,66 @@ fn pad_thin(crop: RgbImage, bounds: Quad) -> (RgbImage, Quad) {
             nh as f32 / h as f32,
         )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_failed_columns_and_reports_unresolved_gaps() {
+        let mut crop = RgbImage::from_pixel(100, 80, Rgb([255; 3]));
+        for x in [10, 40, 70] {
+            imageops::replace(&mut crop, &RgbImage::new(12, 60), x, 10);
+        }
+        let mut responses = [
+            ("右", None),
+            ("partial", Some("limit")),
+            ("中 文", None),
+            ("  ", None),
+            ("bad", Some("repeat")),
+        ]
+        .into_iter();
+        let mut calls = Vec::new();
+        let mut warnings = Vec::new();
+        let lines = read_columns(
+            &crop,
+            Quad::rect(100., 200., 100., 80.),
+            512,
+            &mut warnings,
+            |strip, limit| {
+                calls.push((strip.width(), limit));
+                let (text, warning) = responses.next().unwrap();
+                Ok(super::super::vl::Generation {
+                    text: text.into(),
+                    warning: warning.map(String::from),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [(18, 256), (18, 256), (28, 512), (18, 256), (28, 512)]
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "右");
+        assert_eq!(lines[1].text, "中文");
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("(140, 210) · limit"));
+        assert!(warnings[1].contains("(110, 210)") && warnings[1].contains("repeat"));
+    }
+
+    #[test]
+    fn missing_labels_include_candidates_past_24() {
+        let image = RgbImage::new(100, 800);
+        let boxes: Vec<_> = (0..40)
+            .map(|i| Quad::rect(10., (i * 20) as f32, 60., 12.))
+            .collect();
+        let regions =
+            missing_label_regions(&image, &boxes, &[], true, &Control::default()).unwrap();
+        assert_eq!(regions.len(), boxes.len());
+        for (region, q) in regions.iter().zip(boxes) {
+            assert_eq!(region.quad.bounds(), q.bounds());
+        }
+    }
 }
