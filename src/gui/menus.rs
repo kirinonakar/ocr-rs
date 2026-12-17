@@ -45,6 +45,9 @@ fn item(
 ) -> Stateful<Div> {
     let color = if selected { pal.accent } else { pal.secondary };
     press(caption.to_owned(), action, true, cx)
+        .when(matches!(action, Action::Run), |d| {
+            d.tooltip(shortcut_tip(pal, caption, "Ctrl+Enter"))
+        })
         .w_full()
         .h(px(37.))
         .px(px(10.))

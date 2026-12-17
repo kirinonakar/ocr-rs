@@ -2,7 +2,7 @@
 //!
 //! The block keeps its place in the results list while it is corrected, so the
 //! surrounding context, font and scroll position stay visible.
-use super::components::{col, label, row};
+use super::components::{col, label, row, shortcut_tip};
 use super::preferences::Palette;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
@@ -546,7 +546,16 @@ impl BlockEditor {
         };
         let hover = if apply { pal.accent } else { pal.selected };
         div()
-            .id(if apply { "editor-apply" } else { "editor-cancel" })
+            .id(if apply {
+                "editor-apply"
+            } else {
+                "editor-cancel"
+            })
+            .tooltip(shortcut_tip(
+                pal,
+                text,
+                if apply { "Ctrl+Enter" } else { "Esc" },
+            ))
             .flex_none()
             .h(px(23.))
             .px(px(10.))

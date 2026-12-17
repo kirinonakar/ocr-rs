@@ -1,6 +1,7 @@
 use super::preferences::Palette;
-use super::state::{Action, Workspace};
+use super::state::{Action, Menu, Workspace};
 use gpui::{Context, Div, ElementId, FontWeight, Stateful, Svg, div, prelude::*, px, rgb, svg};
+use ocr_rs::locale::tr;
 
 pub fn document_font() -> gpui::Font {
     // Prefer monochrome enclosed letters over color emoji fallback.
@@ -182,6 +183,41 @@ pub fn press(
         .when(!enabled, |d| d.opacity(0.45))
 }
 
+struct ShortcutTip {
+    text: String,
+    palette: Palette,
+}
+
+impl Render for ShortcutTip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.palette;
+        label(self.text.clone(), 12., pal.ink)
+            .whitespace_nowrap()
+            .px(px(9.))
+            .py(px(5.))
+            .rounded(px(5.))
+            .bg(rgb(pal.surface))
+            .border_1()
+            .border_color(rgb(pal.divider))
+            .shadow_sm()
+    }
+}
+
+pub fn shortcut_tip(
+    palette: Palette,
+    caption: &str,
+    keys: &str,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + use<> {
+    let text = format!("{caption} ({keys})");
+    move |_, cx| {
+        cx.new(|_| ShortcutTip {
+            text: text.clone(),
+            palette,
+        })
+        .into()
+    }
+}
+
 pub fn button(
     pal: Palette,
     action: Action,
@@ -213,6 +249,19 @@ pub fn button(
         _ => text,
     };
     press(id.to_owned(), action, enabled, cx)
+        .map(|b| {
+            let (caption, keys) = match action {
+                Action::Open => (text, "Ctrl+O"),
+                Action::Folder => (text, "Ctrl+Shift+O"),
+                Action::Run => (text, "Ctrl+Enter"),
+                Action::Cancel | Action::Dismiss => (text, "Esc"),
+                Action::Copy => (tr("복사", "Copy"), "Ctrl+C"),
+                Action::Toggle(Menu::Save) => (tr("저장", "Save"), "Ctrl+S"),
+                Action::Retry(_) | Action::SubmitPassword => (text, "Enter"),
+                _ => return b,
+            };
+            b.tooltip(shortcut_tip(pal, caption, keys))
+        })
         .justify_center()
         .gap(px(7.))
         .px(px(12.))
@@ -242,6 +291,21 @@ pub fn square(
     cx: &mut Context<Workspace>,
 ) -> Stateful<Div> {
     press(id, action, enabled, cx)
+        .map(|b| {
+            let (caption, keys) = match action {
+                Action::Toggle(Menu::Interface) => (tr("설정", "Settings"), "Ctrl+,"),
+                Action::Undo => (tr("실행 취소", "Undo"), "Ctrl+Z"),
+                Action::Page(-1) => (tr("이전 페이지", "Previous page"), "Page Up"),
+                Action::Page(1) => (tr("다음 페이지", "Next page"), "Page Down"),
+                Action::Zoom(-1) => (tr("축소", "Zoom out"), "Ctrl+-"),
+                Action::Zoom(1) => (tr("확대", "Zoom in"), "Ctrl++"),
+                Action::Fit => (tr("화면에 맞추기", "Fit to window"), "Ctrl+0"),
+                Action::ClearBlock => (tr("선택 해제", "Clear selection"), "Esc"),
+                Action::Dismiss => (tr("닫기", "Close"), "Esc"),
+                _ => return b,
+            };
+            b.tooltip(shortcut_tip(pal, caption, keys))
+        })
         .justify_center()
         .size(px(27.))
         .rounded(px(5.))
