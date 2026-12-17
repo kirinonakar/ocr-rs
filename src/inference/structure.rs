@@ -156,7 +156,13 @@ pub(super) fn receipt(labels: &[Line], bounds: Quad, text: &str) -> Option<Grid>
     static PRICE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[0-9]{1,3}(?:,[0-9]{3})+$").unwrap());
     let compact = |s: &str| s.split_whitespace().collect::<String>();
-    // Do not discard a preamble by treating a header inside the block as its start.
+    // Spotting sees crop padding too. Only skip leading lines whose
+    // centers lie above the table, keeping any actual preamble intact.
+    let top = bounds.bounds()[1];
+    let labels = &labels[labels
+        .iter()
+        .take_while(|l| l.quad.point(0.5, 0.5)[1] < top)
+        .count()..];
     let header = labels.get(..3)?;
     if compact(&header[0].text) != "상품명"
         || compact(&header[1].text) != "단가수량"
@@ -442,6 +448,9 @@ mod tests {
         assert!(recovered.text.contains("B\t18,000\t1\t18,000"));
         assert!(recovered.text.contains("₩38,000"));
         assert!(receipt(&labels, BOUNDS, &recovered.text).is_none());
+        let mut padded = estimate_lines("2024-02-01", Quad::rect(10., 3., 100., 8.));
+        padded.extend_from_slice(&labels);
+        assert_eq!(receipt(&padded, BOUNDS, "").unwrap().text, recovered.text);
         let mut prefixed = estimate_lines("주문번호 123", BOUNDS);
         prefixed.extend(labels);
         assert!(receipt(&prefixed, BOUNDS, "").is_none());

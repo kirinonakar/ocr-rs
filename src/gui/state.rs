@@ -246,7 +246,7 @@ impl Entry {
     }
 }
 
-/// A block that is being corrected where it sits in the results list.
+/// A block being corrected in the active result view.
 pub struct Editing {
     pub index: usize,
     pub editor: Entity<super::editor::BlockEditor>,
@@ -937,7 +937,7 @@ impl Workspace {
         }
     }
 
-    /// Correct a block where it sits in the results list.
+    /// Share the editor and undo history across both result views.
     fn begin_edit(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .editing
@@ -974,7 +974,9 @@ impl Workspace {
             });
         });
         self.selected_block = Some(i);
-        self.result_scroll.scroll_to_item(i);
+        if self.tab == Tab::Blocks {
+            self.result_scroll.scroll_to_item(i);
+        }
         self.editing = Some(Editing {
             index: i,
             editor,
@@ -985,7 +987,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_edit(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_edit(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = self.editing.take() else {
             return;
         };
@@ -1022,6 +1024,9 @@ impl Workspace {
         use Action::*;
         if self.picking {
             return;
+        }
+        if self.tab == Tab::Html && self.editing.is_some() {
+            self.finish_edit(true, window, cx);
         }
         let menu = self.menu.take();
         let busy = self.busy.is_some();

@@ -200,6 +200,79 @@ fn render_recognized_page() -> Result<()> {
         assert!(s.page().unwrap().text().contains("日本語"));
     })?;
     render(&mut cx, handle, "results")?;
+    let (position, original) = handle.update(&mut cx, |s, _, _| {
+        let paper = s.interaction.result_paper.get();
+        let page = s.page().unwrap();
+        let [x, y] = page.blocks[0].quad.point(0.5, 0.5);
+        (
+            paper.origin
+                + point(
+                    paper.size.width * (x / page.width as f32),
+                    paper.size.height * (y / page.height as f32),
+                ),
+            page.text(),
+        )
+    })?;
+    for click_count in 1..=2 {
+        for event in [
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            }),
+        ] {
+            cx.update_window(handle.into(), |_, w, cx| w.dispatch_event(event, cx))?;
+        }
+        render(
+            &mut cx,
+            handle,
+            if click_count == 1 {
+                "html-selected"
+            } else {
+                "html-edit"
+            },
+        )?;
+        handle.update(&mut cx, |s, _, _| {
+            assert_eq!(s.selected_block, Some(0));
+            assert_eq!(s.editing.is_some(), click_count == 2);
+        })?;
+    }
+    handle.update(&mut cx, |s, w, cx| {
+        use gpui::EntityInputHandler;
+        s.editing.as_ref().unwrap().editor.update(cx, |editor, cx| {
+            assert!(editor.focus.is_focused(w));
+            let len = editor.text().encode_utf16().count();
+            editor.replace_text_in_range(Some(0..len), "수정 日本語", w, cx);
+        });
+    })?;
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.dispatch_event(
+            PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("ctrl-enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })?;
+    cx.run_until_parked();
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(s.editing.is_none());
+        assert_eq!(s.page().unwrap().blocks[0].lines[0].text, "수정 日本語");
+        s.act(Action::Undo, w, cx);
+        assert_eq!(s.page().unwrap().text(), original);
+    })?;
     handle.update(&mut cx, |s, w, cx| {
         assert_eq!(s.tab, Tab::Html);
         assert_eq!(s.preview_scroll.max_offset().x, px(0.));

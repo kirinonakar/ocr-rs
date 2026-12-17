@@ -306,32 +306,37 @@ impl Engine {
         Ok(())
     }
 
-    fn read_small_labels(
+    fn read_missing_labels(
         &mut self,
         image: &RgbImage,
         page: &mut Page,
         boxes: &[Quad],
         control: &Control,
     ) -> Result<()> {
-        super::refine::repeated_headings(&mut page.blocks);
+        let chart = image.width().max(image.height()) <= 1000
+            && page.blocks.iter().any(|b| b.kind == "chart")
+            && boxes.len() >= 10;
+        if chart {
+            super::refine::repeated_headings(&mut page.blocks);
+        }
         let mut small = Vec::new();
         for &q in boxes {
-            let (w, h) = q.dimensions();
-
-            if (6.0..=35.0).contains(&h)
-                && w > h * 1.4
-                && !page.blocks.iter().any(|b| {
-                    b.quad.contains(q.point(0.5, 0.5)) || b.quad.overlap(q) > q.area() * 0.4
-                })
-            {
-                let mut region = Region::whole(image, Mode::Text);
+            if let Some(mode) = super::detector::missing_label(q, &page.blocks, chart) {
+                let mut region = Region::whole(image, mode);
+                let (w, h) = q.dimensions();
+                if h > w {
+                    region.kind = "vertical_text";
+                }
                 region.quad = q;
                 small.push(region);
+                if small.len() == 24 {
+                    break;
+                }
             }
         }
         // A photograph can contain a single small label. Read its detected
         // strip when spotting produced only detached digits.
-        for block in &mut page.blocks {
+        for block in page.blocks.iter_mut().filter(|_| chart) {
             if block.kind != "image"
                 || !block
                     .text
@@ -362,7 +367,6 @@ impl Engine {
             }
         }
         if !small.is_empty() {
-            small.truncate(24);
             let start = page.blocks.len();
             self.read_regions(image, page.number, control, page, small)?;
             // Insert missed entries before the next row in the same column.
@@ -391,11 +395,8 @@ impl Engine {
         control: &Control,
     ) -> Result<Page> {
         let (width, height) = image.dimensions();
-        if width.max(height) <= 1000
-            && page.blocks.iter().any(|b| b.kind == "chart")
-            && boxes.len() >= 10
-        {
-            self.read_small_labels(image, &mut page, boxes, control)?;
+        if !boxes.is_empty() {
+            self.read_missing_labels(image, &mut page, boxes, control)?;
         }
         // Locations from padded crops may extend just beyond the original.
         for block in &mut page.blocks {

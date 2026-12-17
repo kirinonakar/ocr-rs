@@ -437,18 +437,26 @@ impl Workspace {
                 }
             }
             clicks.push(
-                press(
-                    ("layout-item", index),
-                    Action::SelectBlock(index, false),
-                    true,
-                    cx,
-                )
-                .absolute()
-                .left(px(x * sx))
-                .top(px(y * sy))
-                .w(px((r - x) * sx))
-                .h(px((b - y) * sy))
-                .hover(|d| d.bg(rgba(0x287aff17))),
+                div()
+                    .id(("layout-item", index))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            let action = if event.click_count() == 2 {
+                                Action::EditBlock(index)
+                            } else {
+                                Action::SelectBlock(index, false)
+                            };
+                            this.act(action, window, cx);
+                        }),
+                    )
+                    .absolute()
+                    .left(px(x * sx))
+                    .top(px(y * sy))
+                    .w(px((r - x) * sx))
+                    .h(px((b - y) * sy))
+                    .hover(|d| d.bg(rgba(0x287aff17))),
             );
             if let Some(text) = merged {
                 paragraphs.push(Paragraph {
@@ -518,6 +526,45 @@ impl Workspace {
             .on_scroll(cx.listener(|s, e, w, cx| s.wheel(Pane::Results, e, w, cx)))
             .bg(rgb(pal.backdrop))
             .child(super::interaction::paper_frame(w, h, width, height).child(paper));
-        self.with_scrollbars(content, Pane::Results, w > width, cx)
+        let pane = self.with_scrollbars(content, Pane::Results, w > width, cx);
+        let Some(editing) = &self.editing else {
+            return pane;
+        };
+        // Keep the editor in viewport coordinates even for tiny or zoomed
+        // regions at the paper edge. Long tables scroll independently.
+        pane.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("edit-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgba(0x10203033))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.finish_edit(true, window, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("html-editor", editing.index))
+                        .occlude()
+                        .w(gpui::relative(0.94))
+                        .max_w(px(680.))
+                        .max_h(gpui::relative(0.92))
+                        .overflow_y_scroll()
+                        .shadow_lg()
+                        .child(editing.editor.clone()),
+                ),
+        )
     }
 }

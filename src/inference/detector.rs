@@ -1,5 +1,5 @@
 //! PP-OCRv6 DB probability map. The detector runs alongside layout and VL.
-use super::layout::Layout;
+use super::{Mode, layout::Layout};
 use crate::{Assets, Block, Quad};
 use anyhow::{Result, ensure};
 use image::{RgbImage, imageops};
@@ -133,6 +133,69 @@ pub(super) fn refine(block: &mut Block, boxes: &[Quad]) {
             line.quad = *q;
             line.estimated = false;
         }
+    }
+}
+
+// A missing diagram label often has a counterpart in the same row
+// or column. Require a recognized peer to avoid reading isolated graphics.
+pub(super) fn missing_label(q: Quad, blocks: &[Block], chart: bool) -> Option<Mode> {
+    let (w, h) = q.dimensions();
+    let [x, y] = q.point(0.5, 0.5);
+    if blocks
+        .iter()
+        .any(|b| b.quad.contains([x, y]) || b.quad.overlap(q) > q.area() * 0.4)
+    {
+        return None;
+    }
+    if chart && (6.0..=35.0).contains(&h) && w > h * 1.4 {
+        return Some(Mode::Text);
+    }
+    if w.min(h) < 8. || w.max(h) < 1.4 * w.min(h) {
+        return None;
+    }
+    blocks
+        .iter()
+        .any(|b| {
+            if !matches!(
+                b.kind.as_str(),
+                "text" | "paragraph_title" | "doc_title" | "vertical_text"
+            ) || b.lines.len() != 1
+            {
+                return false;
+            }
+            let (a, d) = b.quad.dimensions();
+            let [u, v] = b.quad.point(0.5, 0.5);
+            (a / w - 1.).abs() < 0.25
+                && (d / h - 1.).abs() < 0.25
+                && ((x - u).abs() < 0.2 * w || (y - v).abs() < 0.2 * h)
+        })
+        .then_some(Mode::Spotting)
+}
+
+#[test]
+fn only_recover_uncovered_aligned_labels() {
+    for (w, h) in [(45., 150.), (150., 45.)] {
+        let quad = Quad::rect(0., 0., w, h);
+        let blocks = [Block {
+            kind: if w > h {
+                "paragraph_title"
+            } else {
+                "vertical_text"
+            }
+            .into(),
+            quad,
+            layout_score: None,
+            text: "例".into(),
+            markdown: "例".into(),
+            lines: super::structure::estimate_lines("例", quad),
+            table: None,
+            bars: vec![],
+        }];
+        let check = |x, y| missing_label(Quad::rect(x, y, w, h), &blocks, false);
+        assert_eq!(check(300., 2.), Some(Mode::Spotting));
+        assert_eq!(check(0., 300.), Some(Mode::Spotting));
+        assert_eq!(check(0., 0.), None);
+        assert_eq!(check(300., 300.), None);
     }
 }
 

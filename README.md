@@ -31,7 +31,7 @@ Keep `ocr-rs.exe` and `ocr-rs-cli.exe` together when distributing them. Install 
 2. Open PDFs, images or ZIP archives, drop files on the window, or add a folder and its subfolders. **Ready** appears when the installed models finish loading in the background.
 3. Choose **Auto layout** for mixed content, or one recognition task for the whole page. Auto device selection tries Vulkan and falls back to CPU.
 4. Run OCR and compare the original with **HTML**, rendered **MD** with LaTeX, or individual **Blocks**. Box options include lines, regions and estimated character positions.
-5. Drag a rectangle over a missed or incorrect region and press Enter to retry it. Ctrl+Z undoes the most recent correction.
+5. Double-click a region in the **HTML** preview to edit its text. Press Ctrl+Enter to apply or Esc to cancel. Keep the rows and tab-separated columns when editing a table. To retry OCR, drag a rectangle over the original and press Enter. Ctrl+Z undoes the most recent correction.
 6. Copy the result as Markdown or save it. **Batch** exports multiple formats to a chosen folder.
 
 In **Blocks**, **Edit** corrects a block's text (an empty edit removes the block), and Ctrl+Z restores the previous page. Cancel a PDF job with Esc or **Cancel**; **Resume** processes the remaining pages.
