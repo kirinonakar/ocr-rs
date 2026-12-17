@@ -470,3 +470,91 @@ fn cancel_resume_and_vertical_layout() -> Result<()> {
     })?);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires installed Hy-MT3 and runtime"]
+fn toggle_translates_existing_results_without_source_files() -> Result<()> {
+    use super::state::Entry;
+    use ocr_rs::{Block, Document, Page, Quad};
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let root = tempfile::tempdir()?;
+    let assets = Assets::new(None)?;
+    let handle = cx.open_window(size(px(1050.), px(660.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![], w, cx))
+    })?;
+    let text = "Today is a beautiful day.";
+    let source = Arc::new(Document {
+        source: root.path().join("missing.pdf"),
+        source_sha256: String::new(),
+        total_pages: 2,
+        dpi: 144,
+        model: "test",
+        backend: String::new(),
+        translated: None,
+        pages: (1..=2)
+            .map(|number| Page {
+                number,
+                width: 400,
+                height: 200,
+                warnings: vec![],
+                blocks: vec![Block {
+                    kind: "text".into(),
+                    quad: Quad::rect(10., 10., 300., 40.),
+                    layout_score: None,
+                    text: text.into(),
+                    markdown: text.into(),
+                    lines: vec![],
+                    table: None,
+                    bars: vec![],
+                }],
+            })
+            .collect(),
+    });
+    handle.update(&mut cx, |s, w, cx| {
+        for _ in 0..2 {
+            let mut entry = Entry::new(source.source.clone());
+            entry.count = 2;
+            entry.number = 2;
+            entry.doc = Some(source.clone());
+            s.entries.push(entry);
+        }
+        s.entries.push(Entry::new("unrecognized.png".into()));
+        s.act(Action::ToggleTranslation, w, cx);
+        assert!(s.busy.is_some());
+    })?;
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if handle.update(&mut cx, |s, _, _| s.busy.is_none())? {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(180));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(!s.error, "{}", s.message);
+        let translated = s.entries[0].doc.clone().unwrap();
+        for entry in &s.entries[..2] {
+            assert!(
+                entry
+                    .page()
+                    .unwrap()
+                    .text()
+                    .chars()
+                    .any(|c| ('가'..='힣').contains(&c))
+            );
+        }
+        assert!(s.entries[2].doc.is_none());
+        s.act(Action::ToggleTranslation, w, cx);
+        for entry in &s.entries[..2] {
+            assert_eq!(entry.number, 2);
+            assert_eq!(entry.page().unwrap().text(), text);
+            assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &source));
+        }
+        s.act(Action::ToggleTranslation, w, cx);
+        assert!(s.busy.is_none());
+        assert!(Arc::ptr_eq(s.entries[0].doc.as_ref().unwrap(), &translated));
+    })?;
+    Ok(())
+}

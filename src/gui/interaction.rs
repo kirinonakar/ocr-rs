@@ -360,6 +360,7 @@ impl Workspace {
         let Some(entry) = self.entries.get_mut(self.selected) else {
             return;
         };
+        entry.invalidate_translation();
         let Some(doc) = &mut entry.doc else {
             return;
         };

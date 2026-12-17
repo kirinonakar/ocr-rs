@@ -14,6 +14,19 @@ impl Engine {
         mode: Mode,
         control: &Control,
     ) -> Result<Page> {
+        self.correct_with_source(doc, number, selection, mode, control, None)
+    }
+
+    /// Apply the same OCR patch to the original page before translating the result.
+    pub fn correct_with_source(
+        &mut self,
+        doc: &Document,
+        number: usize,
+        selection: Quad,
+        mode: Mode,
+        control: &Control,
+        original: Option<&mut Page>,
+    ) -> Result<Page> {
         let page = doc
             .pages
             .iter()
@@ -96,6 +109,11 @@ impl Engine {
             }
         }
         control.check()?;
+        if let Some(original) = original {
+            apply(original, selection, patch.blocks.clone());
+            original.warnings.extend(patch.warnings.iter().cloned());
+            refine::clean_page(original);
+        }
         let mut result = page.clone();
         apply(&mut result, selection, patch.blocks);
         result.warnings.extend(patch.warnings);

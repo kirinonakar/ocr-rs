@@ -134,6 +134,9 @@ pub struct Entry {
     pub count: usize,
     pub number: usize,
     pub doc: Option<Arc<Document>>,
+    // The other version is kept in memory only, with its own edit history.
+    alternate: Option<Arc<Document>>,
+    alternate_undo: Option<(usize, Page)>,
 
     pub error: Option<String>,
     pub running: bool,
@@ -147,12 +150,59 @@ impl Entry {
             count: 1,
             number: 1,
             doc: None,
+            alternate: None,
+            alternate_undo: None,
 
             error: None,
             running: false,
             undo: None,
         }
     }
+    // A change to the source invalidates the cached translation, never vice versa.
+    pub(super) fn invalidate_translation(&mut self) {
+        if self.doc.as_ref().is_some_and(|d| d.translated.is_none()) {
+            self.alternate = None;
+            self.alternate_undo = None;
+        }
+    }
+
+    fn show_translation(&mut self, enabled: bool) {
+        if self.alternate.is_some()
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.translated.is_some() != enabled)
+        {
+            std::mem::swap(&mut self.doc, &mut self.alternate);
+            std::mem::swap(&mut self.undo, &mut self.alternate_undo);
+        }
+    }
+
+    fn receive_page(&mut self, page: Document) {
+        self.count = page.total_pages;
+        if page.pages[0].number == 1 {
+            self.doc = Some(Arc::new(page));
+            self.undo = None;
+        } else {
+            self.show_translation(false);
+            if let Some(doc) = &mut self.doc {
+                Arc::make_mut(doc).pages.extend(page.pages);
+            }
+        }
+        self.alternate = None;
+        self.alternate_undo = None;
+    }
+
+    fn finish_document(&mut self, doc: Arc<Document>) {
+        self.count = doc.total_pages;
+        // Page events contain the unmodified OCR pages, including resumed pages.
+        self.alternate = self.doc.take().filter(|d| {
+            doc.translated.is_some() && d.translated.is_none() && d.pages.len() == doc.pages.len()
+        });
+        self.doc = Some(doc);
+        self.alternate_undo = self.undo.take().filter(|_| self.alternate.is_some());
+    }
+
     pub fn complete(&self) -> bool {
         self.doc
             .as_ref()
@@ -449,12 +499,26 @@ impl Workspace {
                     Err(e) => self.model_error = Some(format!("{e:#}")),
                 }
             }
-            Event::Corrected(i, number, page) => {
+            Event::Corrected(i, number, page, original) => {
                 if let Some(entry) = self.entries.get_mut(i)
                     && let Some(doc) = &mut entry.doc
-                    && let Some(previous) = Arc::make_mut(doc).pages.get_mut(number - 1)
+                    && number <= doc.pages.len()
                 {
+                    if let Some(original) = original {
+                        if doc.translated.is_none() {
+                            entry.alternate = Some(doc.clone());
+                            entry.alternate_undo = entry.undo.take();
+                            Arc::make_mut(doc).translated = self.settings.translate.clone();
+                        }
+                        if let Some(source) = &mut entry.alternate {
+                            let previous = &mut Arc::make_mut(source).pages[number - 1];
+                            entry.alternate_undo =
+                                Some((number, std::mem::replace(previous, original)));
+                        }
+                    }
+                    let previous = &mut Arc::make_mut(doc).pages[number - 1];
                     entry.undo = Some((number, std::mem::replace(previous, page)));
+                    entry.invalidate_translation();
                     self.interaction.clear_selection();
                     self.selected_block = None;
                 }
@@ -532,13 +596,7 @@ impl Workspace {
             }
             Event::Page(i, p) => {
                 if let Some(e) = self.entries.get_mut(i) {
-                    e.count = p.total_pages;
-                    if p.pages[0].number == 1 {
-                        e.doc = Some(Arc::new(p));
-                        e.undo = None;
-                    } else if let Some(doc) = &mut e.doc {
-                        Arc::make_mut(doc).pages.extend(p.pages);
-                    }
+                    e.receive_page(p);
                 }
             }
             Event::Result(i, result) => {
@@ -548,9 +606,7 @@ impl Workspace {
 
                     match result {
                         Ok(doc) => {
-                            e.count = doc.total_pages;
-                            e.doc = Some(doc);
-                            e.undo = None;
+                            e.finish_document(doc);
                         }
                         Err(error) if !self.busy.as_ref().is_some_and(Control::cancelled) => {
                             if password_required(&error) {
@@ -719,6 +775,41 @@ impl Workspace {
         Ok(())
     }
 
+    fn switch_translation(&mut self) {
+        let target = self.settings.translate.as_ref();
+        let mut documents = Vec::new();
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let cached = entry.alternate.as_ref().and_then(|d| d.translated.as_ref());
+            if target.is_none() || cached == target {
+                entry.show_translation(target.is_some());
+            }
+            if target.is_some()
+                && let Some(doc) = &entry.doc
+                && doc.translated.is_none()
+                && !doc.pages.is_empty()
+            {
+                documents.push((index, doc.clone()));
+            }
+        }
+        self.selected_block = None;
+        self.interaction = Interaction::default();
+        if let Some(target) = target
+            && !documents.is_empty()
+        {
+            self.launch(
+                Work::Translate {
+                    documents,
+                    target: target.clone(),
+                    device: self.settings.device,
+                },
+                tr(
+                    "인식 결과 번역 준비 중",
+                    "Preparing to translate OCR results",
+                ),
+            );
+        }
+    }
+
     fn run(&mut self, output: Option<PathBuf>, target: Option<Target>) {
         if self.entries.is_empty() {
             return;
@@ -751,6 +842,8 @@ impl Workspace {
                     Target::Page => false,
                 }) {
                     None
+                } else if !e.complete() && e.doc.as_ref().is_some_and(|d| d.translated.is_some()) {
+                    e.alternate.clone()
                 } else if reuse || !e.complete() {
                     e.doc.clone()
                 } else {
@@ -800,6 +893,7 @@ impl Workspace {
         page.blocks.remove(i);
         self.editing = None;
         let e = &mut self.entries[self.selected];
+        e.invalidate_translation();
         if let Some(doc) = &mut e.doc {
             let old = std::mem::replace(&mut Arc::make_mut(doc).pages[e.number - 1], page);
             e.undo = Some((e.number, old));
@@ -815,6 +909,7 @@ impl Workspace {
     }
     fn handle_edit(&mut self, page: Page) {
         let e = &mut self.entries[self.selected];
+        e.invalidate_translation();
         if let Some(doc) = &mut e.doc {
             let old = std::mem::replace(&mut Arc::make_mut(doc).pages[e.number - 1], page);
             e.undo = Some((e.number, old));
@@ -948,9 +1043,13 @@ impl Workspace {
                         ocr_rs::translate::Target::new(LANGUAGES[index]);
                     self.menu = Some(Menu::Interface);
                 } else {
+                    self.finish_edit(true, window, cx);
                     self.options.translation_enabled = !self.options.translation_enabled;
                 }
                 self.settings.translate = self.options.translation_target();
+                if matches!(action, ToggleTranslation) {
+                    self.switch_translation();
+                }
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }
@@ -1016,6 +1115,7 @@ impl Workspace {
                         Work::Correct {
                             index: self.selected,
                             number: entry.number,
+                            original: entry.alternate.clone().filter(|_| doc.translated.is_some()),
                             doc,
                             selection,
                             mode,
@@ -1048,6 +1148,7 @@ impl Workspace {
                     && let Some(page) = Arc::make_mut(doc).pages.get_mut(n - 1)
                 {
                     *page = old;
+                    e.invalidate_translation();
                     self.selected_block = None;
                     self.interaction.clear_selection();
                     self.error = false;
@@ -1403,6 +1504,52 @@ fn mcp_config(cli: &Path, models: &Path, toml: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_result_keeps_original_pages_until_edited_or_replaced() {
+        let mut entry = Entry::new("document.pdf".into());
+        let page = |number| Document {
+            source: "document.pdf".into(),
+            source_sha256: String::new(),
+            total_pages: 2,
+            dpi: 144,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+            pages: vec![Page {
+                number,
+                width: 400,
+                height: 300,
+                blocks: vec![],
+                warnings: vec![],
+            }],
+        };
+        entry.receive_page(page(1));
+        entry.receive_page(page(2));
+        entry.number = 2;
+        let original = entry.doc.clone().unwrap();
+        let mut translated = (*original).clone();
+        translated.translated = Some(Default::default());
+        let translated = Arc::new(translated);
+        entry.finish_document(translated.clone());
+        entry.undo = Some((2, entry.page().unwrap().clone()));
+        entry.show_translation(false);
+        assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &original));
+        assert_eq!(entry.page().unwrap().number, 2);
+        assert!(entry.undo.is_none());
+        entry.show_translation(true);
+        assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &translated));
+        assert!(entry.undo.is_some());
+        entry.show_translation(false);
+        entry.invalidate_translation();
+        entry.show_translation(true);
+        assert!(Arc::ptr_eq(entry.doc.as_ref().unwrap(), &original));
+        entry.finish_document(translated);
+        entry.receive_page(page(1));
+        entry.show_translation(true);
+        assert!(!entry.complete());
+        assert!(entry.alternate.is_none());
+    }
+
     #[test]
     fn config_roundtrips_windows_paths() {
         let exe = Path::new(r"C:\OCR 도구\ocr-rs-cli.exe");

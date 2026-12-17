@@ -36,7 +36,7 @@ pub fn texture(image: RgbImage) -> Arc<RenderImage> {
 pub enum Event {
     Loading(u64, String),
     Loaded(u64, Result<Option<String>>),
-    Corrected(usize, usize, Page),
+    Corrected(usize, usize, Page, Option<Page>),
     Status(String),
     Preview(usize, Result<Preview>),
     Files(Vec<PathBuf>),
@@ -119,6 +119,11 @@ pub struct Input {
 
 pub enum Work {
     Discover(Vec<PathBuf>),
+    Translate {
+        documents: Vec<(usize, Arc<Document>)>,
+        target: ocr_rs::translate::Target,
+        device: Device,
+    },
     Install(Assets),
     Recognize {
         settings: Settings,
@@ -129,6 +134,7 @@ pub enum Work {
         index: usize,
         number: usize,
         doc: Arc<Document>,
+        original: Option<Arc<Document>>,
         selection: Quad,
         mode: Mode,
         settings: Settings,
@@ -327,6 +333,28 @@ impl Work {
     ) -> Result<String> {
         control.check()?;
         match self {
+            Work::Translate {
+                documents,
+                target,
+                device,
+            } => {
+                let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
+                let session = translation.get_or_insert_with(|| Session::new(assets, device));
+                for (index, source) in documents {
+                    control.check()?;
+                    let mut translated = (*source).clone();
+                    session.translate_document(&mut translated, &target, control)?;
+                    control.check()?;
+                    events
+                        .send(Event::Result(index, Ok(Arc::new(translated))))
+                        .ok()
+                        .context(tr("종료됨", "Closed"))?;
+                }
+                Ok(message!(
+                    "번역 완료 · {target}",
+                    "Translation complete · {target}"
+                ))
+            }
             Work::Discover(paths) => {
                 let files = batch::collect(&paths, true)?;
                 control.check()?;
@@ -374,21 +402,36 @@ impl Work {
                 index,
                 number,
                 doc,
+                original,
                 selection,
                 mode,
                 settings,
             } => {
                 let engine = engine.context(tr("모델 준비 실패", "Model not ready"))?;
-                let mut page = engine.correct(&doc, number, selection, mode, control)?;
+                let mut source_page = original
+                    .as_ref()
+                    .and_then(|d| d.pages.get(number - 1))
+                    .cloned();
+                let mut page = engine.correct_with_source(
+                    &doc,
+                    number,
+                    selection,
+                    mode,
+                    control,
+                    source_page.as_mut(),
+                )?;
                 if let Some(target) = &settings.translate {
                     let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
-                    let session = translation
-                        .get_or_insert_with(|| Session::new(assets, settings.device));
-                    let original = doc.pages.iter().find(|p| p.number == number);
-                    session.translate_page(&mut page, original, target, control)?;
+                    let session =
+                        translation.get_or_insert_with(|| Session::new(assets, settings.device));
+                    if source_page.is_none() {
+                        source_page = Some(page.clone());
+                    }
+                    let previous = doc.pages.iter().find(|p| p.number == number);
+                    session.translate_page(&mut page, previous, target, control)?;
                 }
                 control.check()?;
-                let _ = events.send(Event::Corrected(index, number, page));
+                let _ = events.send(Event::Corrected(index, number, page, source_page));
                 Ok(tr(
                     "선택 영역을 다시 인식했습니다 · Ctrl+Z로 취소",
                     "Selection recognized · Ctrl+Z to undo",
@@ -424,13 +467,14 @@ impl Work {
                     .into_iter()
                     .next()
                     .context(tr("페이지 결과가 없습니다", "No page result"))?;
+                let source_page = settings.translate.as_ref().map(|_| page.clone());
                 if let Some(target) = &settings.translate {
                     let assets = assets.context(tr("모델 준비 실패", "Model not ready"))?;
                     let session = translation
                         .get_or_insert_with(|| Session::new(assets, settings.device));
                     session.translate_page(&mut page, None, target, control)?;
                 }
-                let _ = events.send(Event::Corrected(index, number, page));
+                let _ = events.send(Event::Corrected(index, number, page, source_page));
                 Ok(tr(
                     "페이지를 다시 인식했습니다 · Ctrl+Z로 취소",
                     "Page recognized · Ctrl+Z to undo",
