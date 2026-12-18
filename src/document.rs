@@ -160,20 +160,18 @@ pub struct Block {
     pub bars: Vec<Bar>,
 }
 
-/// A vertical block has one narrow column per line, so a two-column block fits
-/// only two horizontal characters per line. Widen it to at least a few columns
-/// while staying inside the page.
+/// Allow up to 30% extra width for horizontal translations. The renderers
+/// wrap the passage and fit its font size within the resulting rectangle.
 fn widened(block: &Block, frame: Quad) -> Quad {
     let [left, top, right, bottom] = block.quad.bounds();
     let width = right - left;
-    // Column width comes from the line boxes, so a user resized or already
-    // widened box is never widened a second time.
+    // Stop growing once the box spans four source columns.
     let column = block
         .lines
         .iter()
         .map(|line| line.quad.dimensions().0)
         .fold(0., f32::max);
-    let wanted = (column * 4.).max(width);
+    let wanted = (column * 4.).min(width * 1.3);
     if wanted <= width + 0.5 {
         return block.quad;
     }
@@ -683,6 +681,26 @@ mod tests {
             translated: None,
         }
     }
+    #[test]
+    fn translated_vertical_passage_limits_width_and_stays_on_page() {
+        let frame = Quad::rect(0., 0., 100., 100.);
+        let mut block = sample().pages.remove(0).blocks.remove(0);
+        block.table = None;
+        block.kind = "vertical_text".into();
+        block.text = "긴 번역문도 박스 안에서\n줄을 바꿔 표시합니다.".into();
+        for (x, left) in [(40., 37.), (0., 0.), (80., 74.)] {
+            block.quad = Quad::rect(x, 10., 20., 80.);
+            block.lines = vec![Line {
+                text: block.text.clone(),
+                quad: block.quad,
+                estimated: false,
+            }];
+            assert_eq!(block.paragraph_bounds(false, frame), None);
+            let bounds = block.paragraph_bounds(true, frame).unwrap();
+            assert_eq!(bounds.bounds(), [left, 10., left + 26., 90.]);
+        }
+    }
+
     #[test]
     fn wrap_passages_without_repositioning_special_content() {
         let frame = Quad::rect(0., 0., 100., 100.);
