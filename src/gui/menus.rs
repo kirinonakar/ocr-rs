@@ -280,6 +280,7 @@ impl Workspace {
                     self.ui.theme == Theme::Dark,
                     cx,
                 ))
+                .child(group(pal, tr("인식", "Recognition")))
                 .child(item(
                     pal,
                     Action::Toggle(Menu::Fonts),
@@ -296,7 +297,14 @@ impl Workspace {
                     self.options.exclude_ruby,
                     cx,
                 ))
-                .child(group(pal, tr("인식", "Recognition")))
+                .child(item(
+                    pal,
+                    Action::AutoBackground,
+                    tr("자동 배경색", "Automatic background color"),
+                    Icon::Bitmap,
+                    self.options.auto_background,
+                    cx,
+                ))
                 .child(item(
                     pal,
                     Action::ToggleLayoutDeform,

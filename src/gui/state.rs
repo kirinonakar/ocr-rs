@@ -146,6 +146,7 @@ pub enum Action {
     ToggleLayoutDeform,
     SkipPdfText,
     ExcludeRuby,
+    AutoBackground,
     TranslationLanguage(usize),
     ToggleTranslation,
     HtmlBackground,
@@ -1119,8 +1120,12 @@ impl Workspace {
                 cx.open_url(GITHUB);
                 self.menu = Some(Menu::About);
             }
-            ExcludeRuby => {
-                self.options.exclude_ruby = !self.options.exclude_ruby;
+            ExcludeRuby | AutoBackground => {
+                let flag = match action {
+                    AutoBackground => &mut self.options.auto_background,
+                    _ => &mut self.options.exclude_ruby,
+                };
+                *flag = !*flag;
                 if let Err(e) = self.options.save(&self.config_dir) {
                     self.fail(e);
                 }
@@ -1552,6 +1557,7 @@ impl Workspace {
                                 let style = super::png::PreviewStyle {
                                     family: s.output_font().family.to_string(),
                                     background: s.html_background,
+                                    auto_background: s.options.auto_background,
                                     exclude_ruby: s.options.exclude_ruby,
                                 };
                                 let work = if archive {
@@ -1578,6 +1584,7 @@ impl Workspace {
                                 let style = super::png::PreviewStyle {
                                     family: s.output_font().family.to_string(),
                                     background: s.html_background,
+                                    auto_background: s.options.auto_background,
                                     exclude_ruby: s.options.exclude_ruby,
                                 };
                                 s.launch(

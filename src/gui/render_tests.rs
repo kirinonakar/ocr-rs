@@ -89,7 +89,7 @@ fn preview_wraps_with_one_font_size_and_keeps_manual_breaks() -> Result<()> {
         let mut previous = usize::MAX;
         for width in [110., 560.] {
             let (spacing, lines) = super::positioned::fit_paragraph(
-                text.into(), s.output_font(), width, 180., w,
+                text.into(), s.output_font(), width, 180., 0x152339, w,
             );
             assert_eq!(lines.len(), 4);
             assert!(lines[1].text.is_empty());
@@ -151,7 +151,12 @@ fn start_and_settings() -> Result<()> {
         assert!(s.settings.use_layout_deform);
         s.act(Action::SkipPdfText, w, cx);
         s.act(Action::ExcludeRuby, w, cx);
+        assert!(!s.options.auto_background);
+        s.act(Action::AutoBackground, w, cx);
         let saved = ocr_rs::output_options::OutputOptions::read(root.path());
+        assert!(saved.auto_background);
+        s.act(Action::AutoBackground, w, cx);
+        assert!(!s.options.auto_background);
         assert_eq!(saved.font, s.options.font);
         assert!(saved.use_layout_deform);
         assert!(saved.skip_pdf_text);
@@ -765,5 +770,78 @@ fn toggle_translates_existing_results_without_source_files() -> Result<()> {
         assert!(s.busy.is_none());
         assert!(Arc::ptr_eq(s.entries[0].doc.as_ref().unwrap(), &translated));
     })?;
+    Ok(())
+}
+
+#[test]
+fn automatic_colors_paint_the_result_without_the_original_underneath() -> Result<()> {
+    use super::{state::Entry, worker};
+    use ocr_rs::{Block, Document, Line, Page, Quad};
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let root = tempfile::tempdir()?;
+    let assets = Assets::new(Some(root.path().to_owned()))?;
+    let handle = cx.open_window(size(px(1100.), px(700.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![], w, cx))
+    })?;
+    cx.simulate_window_scale_factor_change(handle.into(), 1.);
+    handle.update(&mut cx, |s, _, cx| {
+        let quad = Quad::rect(20., 20., 300., 80.);
+        let mut entry = Entry::new(root.path().join("colors.png"));
+        entry.doc = Some(Arc::new(Document {
+            source: entry.path.clone(),
+            source_sha256: String::new(),
+            total_pages: 1,
+            dpi: 144,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+            pages: vec![Page {
+                number: 1,
+                width: 360,
+                height: 160,
+                preserve_pdf_text: false,
+                warnings: vec![],
+                blocks: vec![Block {
+                    kind: "text".into(),
+                    quad,
+                    layout_score: None,
+                    text: "TEST".into(),
+                    markdown: "TEST".into(),
+                    lines: vec![Line { text: "TEST".into(), quad, estimated: false }],
+                    table: None,
+                    bars: vec![],
+                }],
+            }],
+        }));
+        s.entries.push(entry);
+        s.preview = Some(worker::Preview {
+            width: 360,
+            height: 160,
+            count: 1,
+            colors: Default::default(),
+            image: worker::texture(image::RgbImage::from_fn(360, 160, |x, _| {
+                image::Rgb(if x < 65 { [255, 224, 32] } else { [96, 16, 64] })
+            })),
+        });
+        s.ready = true;
+        s.tab = Tab::Html;
+        s.html_background = false;
+        s.options.auto_background = true;
+        cx.notify();
+    })?;
+    render(&mut cx, handle, "automatic-colors")?;
+    let area = handle.update(&mut cx, |s, _, _| s.interaction.result_paper.get())?;
+    let frame = cx.capture_screenshot(handle.into())?;
+    let mut paper = 0;
+    let mut ink = 0;
+    for (x, y, pixel) in frame.enumerate_pixels() {
+        if area.contains(&point(px(x as f32), px(y as f32))) {
+            let [r,g,b,_] = pixel.0;
+            paper += usize::from(r.abs_diff(96)<4 && g.abs_diff(16)<4 && b.abs_diff(64)<4);
+            ink += usize::from(r>240 && g>200 && b<50);
+        }
+    }
+    assert!(paper > 1000 && ink > 50, "paper={paper}, ink={ink}, area={area:?}");
     Ok(())
 }

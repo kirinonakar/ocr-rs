@@ -1,5 +1,6 @@
 //! Standalone positioned HTML. Export only recognized content, once. Each
 //! line uses the same quadrilateral as the preview and the PDF text layer.
+use crate::colors::{Colors, PageColors};
 use crate::{Block, Control, Document, Line, Quad, Table, locale::tr, message};
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -25,6 +26,9 @@ svg.line{position:absolute;display:block;overflow:visible;white-space:pre;user-s
 text::selection{background:#2779f754}table{border-spacing:0;border-collapse:collapse;table-layout:fixed}
 th,td{position:relative;border:1px solid #566071;padding:0}th{font-weight:600}
 th>svg.line,td>svg.line{background:white}
+article[data-colors] :is(th,td)>svg.line{background:inherit}
+article[data-colors] .equation{color:inherit}
+article[data-colors]{print-color-adjust:exact;-webkit-print-color-adjust:exact}
 .equation{display:flex;align-items:center;justify-content:center;color:#101620}
 math{font-family:'Cambria Math','STIX Two Math',math}
 @media print{body,main,article{padding:0;margin:0;box-shadow:none;background:#fff}article+article{break-before:page}}
@@ -34,6 +38,26 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
     let options = crate::Assets::config_dir()
         .map(|dir| crate::output_options::OutputOptions::read(&dir))
         .unwrap_or_default();
+    write_with_options(doc, out, control, &options)
+}
+
+fn color_style(colors: Colors) -> String {
+    format!(
+        ";background:#{:06x};color:#{:06x}",
+        colors.paper, colors.ink
+    )
+}
+
+fn write_with_options(
+    doc: &Document,
+    out: &mut impl Write,
+    control: &Control,
+    options: &crate::output_options::OutputOptions,
+) -> Result<()> {
+    let source = options
+        .auto_background
+        .then(|| crate::Source::for_document(doc).ok())
+        .flatten();
     // CSS escapes keep names from breaking the quoted declaration or style tag.
     let family = options
         .family()
@@ -67,20 +91,29 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
         ));
         let (w, h) = (page.width, page.height);
         let frame = Quad::rect(0., 0., w as f32, h as f32);
+        let colors = source
+            .as_ref()
+            .and_then(|s| s.render(page.number, doc.dpi).ok())
+            .map(|image| PageColors::new(image, page));
+        let attr = if colors.is_some() { " data-colors" } else { "" };
         writeln!(
             out,
-            r#"<article data-page="{}" style="aspect-ratio:{w}/{h}">"#,
+            r#"<article data-page="{}"{attr} style="aspect-ratio:{w}/{h}">"#,
             page.number
         )?;
         for block in &page.blocks {
             if !block.quad.valid() {
                 continue;
             }
+            let palette = colors.as_ref().map(|c| c.sample(block.quad));
             let display = block.positioned();
             let block = display.as_ref();
             let paragraph = block.paragraph_bounds(translated, frame);
             let quad = paragraph.unwrap_or(block.quad);
-            let pos = placement(quad, frame);
+            let mut pos = placement(quad, frame);
+            if let Some(palette) = palette {
+                pos.push_str(&color_style(palette));
+            }
             fit |= block.is_formula()
                 || block.lines.iter().any(|l| {
                     crate::inline::has_ruby(&l.text)
@@ -91,7 +124,15 @@ pub(super) fn write(doc: &Document, out: &mut impl Write, control: &Control) -> 
             // Merged text may still need a smaller size after real fonts load.
             fit |= paragraph.is_some();
             if let Some(table) = &block.table {
-                write_table(block, table, &pos, math.as_ref(), !translated, out)?;
+                write_table(
+                    block,
+                    table,
+                    &pos,
+                    math.as_ref(),
+                    !translated,
+                    colors.as_ref(),
+                    out,
+                )?;
                 continue;
             }
             let tag = block.html_tag();
@@ -278,6 +319,7 @@ fn write_table(
     pos: &str,
     math: Option<&LatexToMathML>,
     vertical: bool,
+    colors: Option<&PageColors>,
     out: &mut impl Write,
 ) -> Result<()> {
     write!(out, r#"<table style="{pos}"><colgroup>"#)?;
@@ -309,8 +351,15 @@ fn write_table(
             if c.colspan > 1 {
                 write!(out, " colspan=\"{}\"", c.colspan)?;
             }
-            write!(out, ">")?;
             let cell = block.quad.map(grid.bounds(c));
+            if let Some(colors) = colors {
+                write!(
+                    out,
+                    r#" style="{}""#,
+                    color_style(colors.sample(cell)).trim_start_matches(';')
+                )?;
+            }
+            write!(out, ">")?;
             for line in block.lines.iter().skip(c.first_line).take(c.line_count) {
                 if !mixed(line, cell, false, math, out)? {
                     write_line(line, cell, vertical, out)?;
@@ -326,6 +375,80 @@ fn write_table(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_colors_are_saved_per_cell_only_for_the_matching_source() -> anyhow::Result<()> {
+        use crate::{
+            Block, Cell, Control, Document, Page, Quad, Source, Table,
+            output_options::OutputOptions,
+        };
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.png");
+        image::RgbImage::from_fn(200, 80, |x, _| {
+            image::Rgb(match (x < 100, x % 100 < 20) {
+                (true, true) => [255, 255, 255],
+                (true, false) => [32, 64, 96],
+                (false, true) => [144, 16, 48],
+                (false, false) => [255, 240, 200],
+            })
+        })
+        .save(&source)?;
+        let mut doc = Document {
+            source_sha256: Source::open(&source)?.fingerprint().into(),
+            source,
+            total_pages: 1,
+            dpi: 144,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+            pages: vec![Page {
+                number: 1,
+                width: 200,
+                height: 80,
+                preserve_pdf_text: false,
+                warnings: vec![],
+                blocks: vec![Block {
+                    kind: "table".into(),
+                    quad: Quad::rect(0., 0., 200., 80.),
+                    layout_score: None,
+                    text: "A B".into(),
+                    markdown: "A B".into(),
+                    bars: vec![],
+                    lines: vec![],
+                    table: Some(Table {
+                        columns: vec![0., 0.5, 1.],
+                        rows: vec![0., 1.],
+                        source_lines: vec![],
+                        cells: (0..2)
+                            .map(|column| Cell {
+                                row: 0,
+                                column,
+                                rowspan: 1,
+                                colspan: 1,
+                                first_line: 0,
+                                line_count: 0,
+                            })
+                            .collect(),
+                    }),
+                }],
+            }],
+        };
+        let html = |doc: &Document, enabled| -> anyhow::Result<String> {
+            let mut options = OutputOptions::default();
+            options.auto_background = enabled;
+            let mut out = vec![];
+            super::write_with_options(doc, &mut out, &Control::default(), &options)?;
+            Ok(String::from_utf8(out)?)
+        };
+        let plain = html(&doc, false)?;
+        let colored = html(&doc, true)?;
+        assert!(colored.contains(r#"<th style="background:#204060;color:#ffffff">"#));
+        assert!(colored.contains(r#"<th style="background:#fff0c8;color:#901030">"#));
+        assert!(!plain.contains("background:#204060"));
+        doc.source_sha256.clear();
+        assert_eq!(html(&doc, true)?, plain);
+        Ok(())
+    }
+
     #[test]
     fn escapes_untrusted_ocr() {
         assert_eq!(

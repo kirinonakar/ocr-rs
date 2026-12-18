@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use gpui::RenderImage;
-use image::{Frame, RgbImage, Rgba, RgbaImage, imageops};
+use image::{Frame, RgbImage, Rgba, RgbaImage};
 use ocr_rs::locale::tr;
 use ocr_rs::message;
 use ocr_rs::{
@@ -18,6 +18,7 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 
 pub struct Preview {
+    pub colors: super::colors::ColorCache,
     pub image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
@@ -79,17 +80,9 @@ pub fn preview_worker(events: UnboundedSender<Event>) -> mpsc::Sender<PreviewReq
                         let source = &cached.as_ref().unwrap().0;
                         let image = source.render(request.page, request.dpi)?;
                         let (width, height) = image.dimensions();
-                        let image = if width.max(height) > 3200 {
-                            let ratio = 3200. / width.max(height) as f32;
-                            imageops::thumbnail(
-                                &image,
-                                ((width as f32 * ratio) as u32).max(1),
-                                ((height as f32 * ratio) as u32).max(1),
-                            )
-                        } else {
-                            image
-                        };
+                        let image = ocr_rs::colors::preview_size(image);
                         Ok(Preview {
+                            colors: Default::default(),
                             width,
                             height,
                             image: texture(image),

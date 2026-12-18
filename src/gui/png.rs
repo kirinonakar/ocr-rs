@@ -3,6 +3,7 @@
 //! preview layout without depending on GPUI's test-only capture API.
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
+use ocr_rs::colors::{DEFAULT, PageColors};
 use ocr_rs::locale::tr;
 use ocr_rs::message;
 use ocr_rs::{Control, Document, Line, Quad, Source};
@@ -20,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 
-const INK: u32 = 0x152339;
+const INK: u32 = DEFAULT.ink;
 const LINE_HEIGHT: f32 = 1.3;
 
 type WrapToken = (String, Vec<u16>);
@@ -181,6 +182,13 @@ impl Canvas {
         };
         self.fonts.insert(key, (font, cell));
         cell
+    }
+
+    fn ink(&self, color: u32) {
+        // SAFETY: the canvas owns the live device context.
+        unsafe {
+            SetTextColor(self.dc, colorref(color));
+        }
     }
 
     fn measure(&self, wide: &[u16]) -> f32 {
@@ -426,6 +434,7 @@ impl Drop for Canvas {
 pub struct PreviewStyle {
     pub family: String,
     pub background: bool,
+    pub auto_background: bool,
     pub exclude_ruby: bool,
 }
 
@@ -444,17 +453,20 @@ fn render(
         .context(tr("페이지 결과가 없습니다", "No page result"))?;
     let mut canvas = Canvas::new(page.width, page.height, &style.family)?;
     // Preserve white paper when the original background is unavailable.
-    let background = source.is_some();
-    if let Some(source) = source
-        && let Ok(raster) = source.render(number, doc.dpi)
-    {
-        canvas.blit(&raster);
+    let raster = source.and_then(|s| s.render(number, doc.dpi).ok());
+    let background = style.background && raster.is_some();
+    if let Some(image) = raster.as_ref().filter(|_| background) {
+        canvas.blit(image);
     } else {
         canvas.fill(0., 0., page.width as f32, page.height as f32, 0xffffff);
     }
+    let colors = raster
+        .filter(|_| style.auto_background)
+        .map(|image| PageColors::new(image, page));
+    let sample = |q| colors.as_ref().map_or(DEFAULT, |c| c.sample(q));
     let translated = doc.translated.is_some();
     let frame = Quad::rect(0., 0., page.width as f32, page.height as f32);
-    if background {
+    if background && colors.is_none() {
         for block in &page.blocks {
             let [x, y, r, b] = block.background_mask().bounds();
             canvas.fill(x, y, r - x, b - y, 0xffffff);
@@ -465,6 +477,8 @@ fn render(
         if !block.quad.valid() {
             continue;
         }
+        let original = block.background_mask();
+        let palette = sample(block.quad);
         let filtered = block.display_with_ruby_hidden(style.exclude_ruby);
         let display = filtered.positioned();
         let block = display.as_ref();
@@ -472,9 +486,15 @@ fn render(
         let quad = paragraph.unwrap_or(block.quad);
         let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
         let [x, y, r, b] = quad.bounds();
-        // Over the original raster, mask the region white like the preview.
-        if background && paragraph.is_some() {
-            canvas.fill(x, y, r - x, b - y, 0xffffff);
+        if colors.is_some() {
+            if background && original != quad {
+                let [l, t, r, b] = original.bounds();
+                canvas.fill(l, t, r - l, b - t, palette.paper);
+            }
+            canvas.ink(palette.ink);
+        }
+        if colors.is_some() || (background && paragraph.is_some()) {
+            canvas.fill(x, y, r - x, b - y, palette.paper);
         }
         for bar in &block.bars {
             let [bx, by, br, bb] = bar.quad.bounds();
@@ -488,6 +508,11 @@ fn render(
             for cell in &grid.cells {
                 let bounds = block.quad.map(grid.bounds(cell));
                 let [cx, cy, cr, cb] = bounds.bounds();
+                let cell_colors = sample(bounds);
+                if colors.is_some() {
+                    canvas.fill(cx, cy, cr - cx, cb - cy, cell_colors.paper);
+                    canvas.ink(cell_colors.ink);
+                }
                 canvas.stroke(cx, cy, cr - cx, cb - cy, 0x8290a2);
                 for line in block
                     .lines
@@ -497,7 +522,7 @@ fn render(
                 {
                     if !background && line.quad.bounds()[1] < cy {
                         let [lx, ly, lr, lb] = line.quad.bounds();
-                        canvas.fill(lx, ly, lr - lx, lb - ly, 0xffffff);
+                        canvas.fill(lx, ly, lr - lx, lb - ly, cell_colors.paper);
                     }
                     draw_line(
                         &mut canvas,
@@ -581,7 +606,7 @@ pub fn write(
     control: &Control,
 ) -> Result<()> {
     save_progress(control, "PNG", 1, 1, number);
-    let source = background_source(doc, style.background, control)?;
+    let source = background_source(doc, style.background || style.auto_background, control)?;
     let image = render(doc, number, style, source.as_ref(), control)?;
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     encode_png(&image, &mut out)
@@ -620,7 +645,7 @@ pub fn write_zip(
         if total > 1 {
             save_progress(control, "PNG ZIP", 0, total, 0);
         }
-        let source = background_source(doc, style.background, control)?;
+        let source = background_source(doc, style.background || style.auto_background, control)?;
         let mut zip = zip::ZipWriter::new(BufWriter::new(&mut temp));
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -642,7 +667,7 @@ pub fn write_zip(
 }
 
 /// Save the given pages as one PDF, matching the positioned HTML preview
-/// layout. Over the original page each OCR region stays a white box and the
+/// layout. Each OCR region uses the selected preview colors and the
 /// recognized text is kept as real text that can be selected, copied and
 /// searched.
 pub fn write_pdf(
@@ -656,7 +681,7 @@ pub fn write_pdf(
     if total > 1 {
         save_progress(control, "PDF", 0, total, 0);
     }
-    let source = background_source(doc, style.background, control)?;
+    let source = background_source(doc, style.background || style.auto_background, control)?;
     let mut current = 0;
     ocr_rs::export::save_preview(
         doc,
@@ -769,6 +794,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_png_and_pdf_keep_sampled_colors_on_plain_paper() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.png");
+        RgbImage::from_fn(400, 160, |x, _| {
+            image::Rgb(if x < 80 { [255, 224, 32] } else { [96, 16, 64] })
+        })
+        .save(&source)?;
+        let quad = Quad::rect(20., 20., 340., 100.);
+        let doc = Document {
+            source_sha256: Source::open(&source)?.fingerprint().into(),
+            source,
+            total_pages: 1,
+            dpi: 144,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+            pages: vec![ocr_rs::Page {
+                number: 1,
+                width: 400,
+                height: 160,
+                preserve_pdf_text: false,
+                warnings: vec![],
+                blocks: vec![ocr_rs::Block {
+                    kind: "text".into(),
+                    quad,
+                    layout_score: None,
+                    text: "TEST".into(),
+                    markdown: "TEST".into(),
+                    lines: vec![Line {
+                        text: "TEST".into(),
+                        quad,
+                        estimated: false,
+                    }],
+                    table: None,
+                    bars: vec![],
+                }],
+            }],
+        };
+        let mut style = PreviewStyle {
+            family: "Malgun Gothic".into(),
+            background: false,
+            auto_background: true,
+            exclude_ruby: false,
+        };
+        let control = Control::default();
+        let png = dir.path().join("preview.png");
+        let pdf = dir.path().join("preview.pdf");
+        write(&doc, 1, &png, &style, &control)?;
+        write_pdf(&doc, &[1], &pdf, &style, &control)?;
+        for path in [&png, &pdf] {
+            let image = Source::open(path)?.render(1, doc.dpi)?;
+            assert_eq!(image.get_pixel(5, 5).0, [255; 3]);
+            assert_eq!(image.get_pixel(30, 25).0, [96, 16, 64]);
+            assert!(
+                image
+                    .pixels()
+                    .filter(|p| p[0] > 240 && p[1] > 200 && p[2] < 50)
+                    .count()
+                    > 100
+            );
+        }
+        style.auto_background = false;
+        write(&doc, 1, &png, &style, &control)?;
+        assert_eq!(
+            Source::open(&png)?.render(1, doc.dpi)?.get_pixel(30, 25).0,
+            [255; 3]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn preview_progress_counts_exported_pages_in_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let doc = Document {
@@ -795,6 +891,7 @@ mod tests {
         let style = PreviewStyle {
             family: "Malgun Gothic".into(),
             background: false,
+            auto_background: false,
             exclude_ruby: false,
         };
         write_zip(&doc, &dir.path().join("pages.zip"), &style, &control)?;

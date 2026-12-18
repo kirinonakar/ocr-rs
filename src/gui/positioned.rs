@@ -1,6 +1,7 @@
 //! Native counterpart of the exported HTML layout. Only recognition data
 //! is drawn here, over the optional original raster background.
 use super::{
+    colors,
     components::*,
     interaction::{Handle, Pane},
     rich::Formula,
@@ -15,6 +16,7 @@ use ocr_rs::{Line, Quad};
 struct Span {
     text: SharedString,
     bounds: [f32; 4],
+    ink: u32,
     bold: bool,
 }
 
@@ -41,7 +43,7 @@ impl Span {
         let run = [TextRun {
             len: self.text.len(),
             font: face,
-            color: rgb(INK_ON_PAPER).into(),
+            color: rgb(self.ink).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -67,6 +69,7 @@ impl Span {
 
 /// Shape one region at a common size, preserving explicit line breaks.
 struct Paragraph {
+    ink: u32,
     bold: bool,
     text: SharedString,
     bounds: [f32; 4],
@@ -93,7 +96,8 @@ impl Paragraph {
         if self.bold {
             face.weight = FontWeight::BOLD;
         }
-        let (spacing, lines) = fit_paragraph(self.text.clone(), face, width, height, window);
+        let (spacing, lines) =
+            fit_paragraph(self.text.clone(), face, width, height, self.ink, window);
         let mut at = origin + point(px(x * sx), px(y * sy));
         let area = gpui::Bounds::new(at, gpui::size(px(width), px(height)));
         window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
@@ -110,12 +114,13 @@ pub(super) fn fit_paragraph(
     face: gpui::Font,
     width: f32,
     height: f32,
+    ink: u32,
     window: &mut Window,
 ) -> (gpui::Pixels, Vec<WrappedLine>) {
     let run = [TextRun {
         len: text.len(),
         font: face,
-        color: rgb(INK_ON_PAPER).into(),
+        color: rgb(ink).into(),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -153,17 +158,15 @@ pub(super) fn fit_paragraph(
     (spacing, lines)
 }
 
-const INK_ON_PAPER: u32 = 0x152339;
-
 /// Edge of a selected block's resize handle, in screen pixels.
 const HANDLE: f32 = 10.;
 
-fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
+fn spans_for(line: &Line, bold: bool, vertical: bool, ink: u32, spans: &mut Vec<Span>) {
     let (w, h) = line.quad.dimensions();
     let upright = vertical && h > w * 1.7;
     if let Some(parts) = ocr_rs::inline::ruby_lines(line, upright) {
         for part in parts {
-            spans_for(&part, bold, upright, spans);
+            spans_for(&part, bold, upright, ink, spans);
         }
         return;
     }
@@ -181,6 +184,7 @@ fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
                     .to_string()
                     .into(),
                     bounds: q.bounds(),
+                    ink,
                     bold,
                 });
             }
@@ -207,6 +211,7 @@ fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
                 spans.push(Span {
                     text: piece.text().replace(['\r', '\n', '\t'], " ").into(),
                     bounds: [x, y, x + width, end],
+                    ink,
                     bold,
                 });
                 x += width;
@@ -216,12 +221,13 @@ fn spans_for(line: &Line, bold: bool, vertical: bool, spans: &mut Vec<Span>) {
         spans.push(Span {
             text: line.text.replace(['\r', '\n', '\t'], " ").into(),
             bounds: line.quad.bounds(),
+            ink,
             bold,
         });
     }
 }
 
-fn math_line(paper: &mut Div, line: &Line, formula: bool, sx: f32, sy: f32) -> bool {
+fn math_line(paper: &mut Div, line: &Line, formula: bool, ink: u32, sx: f32, sy: f32) -> bool {
     use ocr_rs::math::{Run, native_runs};
     let rows = ocr_rs::math::native_rows(&line.text);
     if rows.len() > 1 {
@@ -232,9 +238,9 @@ fn math_line(paper: &mut Div, line: &Line, formula: bool, sx: f32, sy: f32) -> b
                 quad: line.quad.map(Quad::rect(0., i as f32 * h, 1., h)),
                 estimated: true,
             };
-            if !math_line(paper, &nested, true, sx, sy) {
+            if !math_line(paper, &nested, true, ink, sx, sy) {
                 let [l, t, _, b] = nested.quad.bounds();
-                paper.extend([label(nested.text, (b - t) * sy * 0.75, INK_ON_PAPER)
+                paper.extend([label(nested.text, (b - t) * sy * 0.75, ink)
                     .absolute()
                     .left(px(l * sx))
                     .top(px(t * sy))
@@ -270,9 +276,9 @@ fn math_line(paper: &mut Div, line: &Line, formula: bool, sx: f32, sy: f32) -> b
     for (text, math, width, h) in pieces {
         let w = width * em;
         let item = if let Some(math) = math {
-            math.fit(w, h * em, INK_ON_PAPER)
+            math.fit(w, h * em, ink)
         } else {
-            label(text.replace('~', " "), em, INK_ON_PAPER)
+            label(text.replace('~', " "), em, ink)
                 .line_height(px(em))
                 .whitespace_nowrap()
         };
@@ -322,6 +328,11 @@ impl Workspace {
         };
         let (sx, sy) = (w / sw, h / sh);
         let background = self.html_background && self.preview.is_some();
+        let source = self
+            .preview
+            .as_ref()
+            .filter(|_| self.options.auto_background);
+        let sample = |q| source.map(|p| p.colors.sample(&p.image, (sw, sh), q));
         let mut paper = div()
             .relative()
             .flex_none()
@@ -350,6 +361,7 @@ impl Workspace {
         let number = page.number;
         for (index, block) in page.blocks.iter().enumerate() {
             let original = block.background_mask();
+            let colors::Colors { paper: fill, ink } = sample(block.quad).unwrap_or(colors::DEFAULT);
             let filtered = block.display_with_ruby_hidden(self.options.exclude_ruby);
             let display = filtered.positioned();
             let block = display.as_ref();
@@ -358,11 +370,11 @@ impl Workspace {
             let [x, y, r, b] = quad.bounds();
             // Over the original raster, mask the region so the recognized text
             // stays readable instead of mixing with the scanned glyphs.
-            if background {
-                if original != quad {
-                    paper = paper.child(rect(original, sx, sy).bg(rgb(0xffffff)));
+            if background || source.is_some() {
+                if background && original != quad {
+                    paper = paper.child(rect(original, sx, sy).bg(rgb(fill)));
                 }
-                paper = paper.child(rect(quad, sx, sy).bg(rgb(0xffffff)));
+                paper = paper.child(rect(quad, sx, sy).bg(rgb(fill)));
             }
             for bar in &block.bars {
                 paper = paper.child(rect(bar.quad, sx, sy).bg(rgb(bar.color)));
@@ -437,6 +449,7 @@ impl Workspace {
             let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
             if paragraph.is_some() {
                 paragraphs.push(Paragraph {
+                    ink,
                     bold,
                     text: block.text.replace("\r\n", "\n").replace('\t', " ").into(),
                     bounds: quad.bounds(),
@@ -444,8 +457,14 @@ impl Workspace {
             } else if let Some(grid) = &block.table {
                 for cell in &grid.cells {
                     let bounds = block.quad.map(grid.bounds(cell));
-                    paper =
-                        paper.child(rect(bounds, sx, sy).border_1().border_color(rgb(0x8290a2)));
+                    let cell_colors = sample(bounds);
+                    let ink = cell_colors.map_or(ink, |c| c.ink);
+                    paper = paper.child(
+                        rect(bounds, sx, sy)
+                            .when_some(cell_colors, |d, c| d.bg(rgb(c.paper)))
+                            .border_1()
+                            .border_color(rgb(0x8290a2)),
+                    );
                     for line in block
                         .lines
                         .iter()
@@ -453,13 +472,17 @@ impl Workspace {
                         .take(cell.line_count)
                     {
                         if !background && line.quad.bounds()[1] < bounds.bounds()[1] {
-                            paper = paper.child(rect(line.quad, sx, sy).bg(rgb(0xffffff)));
+                            paper = paper.child(
+                                rect(line.quad, sx, sy)
+                                    .bg(rgb(cell_colors.map_or(fill, |c| c.paper))),
+                            );
                         }
-                        if !math_line(&mut paper, line, false, sx, sy) {
+                        if !math_line(&mut paper, line, false, ink, sx, sy) {
                             spans_for(
                                 line,
                                 cell.row == 0 && grid.cells.len() > 1,
                                 !translated,
+                                ink,
                                 &mut spans,
                             );
                         }
@@ -467,8 +490,8 @@ impl Workspace {
                 }
             } else {
                 for line in &block.lines {
-                    if !math_line(&mut paper, line, block.is_formula(), sx, sy) {
-                        spans_for(line, bold, !translated, &mut spans);
+                    if !math_line(&mut paper, line, block.is_formula(), ink, sx, sy) {
+                        spans_for(line, bold, !translated, ink, &mut spans);
                     }
                 }
             }

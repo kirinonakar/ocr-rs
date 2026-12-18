@@ -7,11 +7,7 @@ use gpui::{
     ScrollEvent, ScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 use ocr_rs::{Block, Quad, locale::tr};
-use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -39,6 +35,7 @@ pub struct Resize {
     handle: Handle,
     /// Pointer position of the previous move, in page coordinates.
     origin: [f32; 2],
+    initial: Quad,
     quad: Quad,
 }
 
@@ -316,6 +313,7 @@ impl Workspace {
             number,
             handle,
             origin,
+            initial: quad,
             quad,
         });
         cx.stop_propagation();
@@ -331,7 +329,10 @@ impl Workspace {
         };
         // Apply only the delta since the previous move, so the edge stays
         // under the pointer instead of accumulating the whole drag each time.
-        let moved = Resize { origin: pos, ..resize };
+        let moved = Resize {
+            origin: pos,
+            ..resize
+        };
         self.interaction.resize = Some(moved);
         let (pw, ph) = match self.page() {
             Some(page) => (page.width as f32, page.height as f32),
@@ -364,6 +365,7 @@ impl Workspace {
         let Some(doc) = &mut entry.doc else {
             return;
         };
+        let translated = doc.translated.is_some();
         let Some(page) = Arc::make_mut(doc)
             .pages
             .iter_mut()
@@ -374,8 +376,19 @@ impl Workspace {
         let Some(block) = page.blocks.get_mut(resize.index) else {
             return;
         };
-        scale_block(block, resize.quad, next);
-        self.interaction.resize = Some(Resize { quad: next, ..moved });
+        // Always use the drag-start geometry so reversing direction restores
+        // the original margins and type size without accumulating rounding.
+        let Some((_, snapshot)) = entry.undo.as_ref().filter(|(n, _)| *n == resize.number) else {
+            return;
+        };
+        let Some(source) = snapshot.blocks.get(resize.index) else {
+            return;
+        };
+        scale_block(block, source, resize.initial, next, translated);
+        self.interaction.resize = Some(Resize {
+            quad: next,
+            ..moved
+        });
         cx.notify();
     }
 
@@ -543,22 +556,68 @@ impl Workspace {
     }
 }
 
-/// Move a block to `new` and map its line boxes proportionally, so the drawn
-/// text size follows the new box size. Line boxes are always mapped, which also
-/// keeps the merged vertical text width floor consistent while dragging.
-fn scale_block(block: &mut Block, old: Quad, new: Quad) {
+/// Project line boxes onto one axis. Count overlapping runs only once, then
+/// spend the available space on text before margins and inter-run gaps.
+fn fit_axis(lines: &mut [[f32; 4]], axis: usize, old: [f32; 2], new: [f32; 2]) {
+    let [start, end] = old;
+    let length = new[1] - new[0];
+    if length >= end - start {
+        let scale = length / (end - start).max(0.01);
+        for line in lines {
+            for i in [axis, axis + 2] {
+                line[i] = new[0] + (line[i] - start) * scale;
+            }
+        }
+        return;
+    }
+
+    let mut order: Vec<_> = (0..lines.len()).collect();
+    order.sort_by(|&i, &j| lines[i][axis].total_cmp(&lines[j][axis]));
+    let left = order.first().map_or(start, |&i| start.min(lines[i][axis]));
+    let mut edge = left;
+    let mut occupied = 0.;
+    for &i in &order {
+        let line = &lines[i];
+        occupied += (line[axis + 2] - edge.max(line[axis])).max(0.);
+        edge = edge.max(line[axis + 2]);
+    }
+    let gaps = end.max(edge) - left - occupied;
+    let text_scale = (length / occupied.max(0.01)).min(1.);
+    let gap_scale = (length - occupied).max(0.) / gaps.max(0.01);
+    edge = left;
+    let mut before = 0.;
+    for i in order {
+        let line = &mut lines[i];
+        before += (line[axis] - edge).max(0.);
+        edge = edge.max(line[axis + 2]);
+        for j in [axis, axis + 2] {
+            line[j] = new[0] + (line[j] - left - before) * text_scale + before * gap_scale;
+        }
+    }
+}
+
+fn scale_block(block: &mut Block, source: &Block, old: Quad, new: Quad, translated: bool) {
     let [ol, ot, or, ob] = old.bounds();
     let [nl, nt, nr, nb] = new.bounds();
-    let sx = if (or - ol).abs() > 0.01 {
-        (nr - nl) / (or - ol)
-    } else {
-        1.
-    };
-    let sy = if (ob - ot).abs() > 0.01 {
-        (nb - nt) / (ob - ot)
-    } else {
-        1.
-    };
+    block.quad = new;
+    // Grid cells and chart marks share a coordinate system. Translations
+    // already fit the full paragraph and use scaled column widths for layout.
+    if !translated
+        && source.table.is_none()
+        && source.bars.is_empty()
+        && !matches!(source.kind.as_str(), "chart" | "table")
+        && !source.is_formula()
+    {
+        let mut bounds: Vec<_> = source.lines.iter().map(|l| l.quad.bounds()).collect();
+        fit_axis(&mut bounds, 0, [ol, or], [nl, nr]);
+        fit_axis(&mut bounds, 1, [ot, ob], [nt, nb]);
+        for (line, [x, y, r, b]) in block.lines.iter_mut().zip(bounds) {
+            line.quad = Quad::rect(x, y, r - x, b - y);
+        }
+        return;
+    }
+    let sx = (nr - nl) / (or - ol).max(0.01);
+    let sy = (nb - nt) / (ob - ot).max(0.01);
     let map = |q: Quad| {
         let [x, y, r, b] = q.bounds();
         Quad::rect(
@@ -568,12 +627,15 @@ fn scale_block(block: &mut Block, old: Quad, new: Quad) {
             (b - y) * sy,
         )
     };
-    block.quad = new;
-    for bar in &mut block.bars {
-        bar.quad = map(bar.quad);
+    for (bar, original) in block.bars.iter_mut().zip(&source.bars) {
+        bar.quad = map(original.quad);
     }
-    for line in block.all_lines_mut() {
-        line.quad = map(line.quad);
+    let originals = source
+        .lines
+        .iter()
+        .chain(source.table.iter().flat_map(|t| &t.source_lines));
+    for (line, original) in block.all_lines_mut().zip(originals) {
+        line.quad = map(original.quad);
     }
 }
 
@@ -589,6 +651,52 @@ fn rect(a: [f32; 2], b: [f32; 2]) -> Quad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversing_a_drag_restores_text_before_the_box_is_full_size() {
+        let original = Block {
+            kind: "text".into(),
+            quad: Quad::rect(0., 0., 300., 100.),
+            layout_score: None,
+            text: "Example".into(),
+            markdown: "Example".into(),
+            lines: vec![ocr_rs::Line {
+                text: "Example".into(),
+                quad: Quad::rect(100., 40., 100., 20.),
+                estimated: false,
+            }],
+            table: None,
+            bars: vec![],
+        };
+        let mut block = original.clone();
+        for (width, height, expected) in [
+            (200., 60., (100., 20.)),
+            (50., 40., (50., 20.)),
+            (120., 30., (100., 20.)),
+        ] {
+            let next = Quad::rect(300. - width, 100. - height, width, height);
+            scale_block(&mut block, &original, original.quad, next, false);
+            assert_eq!(block.lines[0].quad.dimensions(), expected);
+            assert!(block.lines[0].quad.0.iter().all(|&p| next.contains(p)));
+        }
+    }
+
+    #[test]
+    fn resize_consumes_whitespace_before_scaling_text() {
+        let original = [[100., 20., 150., 40.], [20., 20., 80., 40.]];
+        let mut lines = original;
+        fit_axis(&mut lines, 0, [0., 200.], [40., 150.]);
+        fit_axis(&mut lines, 1, [0., 80.], [20., 70.]);
+        assert_eq!(lines, [[100., 30., 150., 50.], [40., 30., 100., 50.]]);
+        lines = original;
+        fit_axis(&mut lines, 0, [0., 200.], [0., 55.]);
+        fit_axis(&mut lines, 1, [0., 80.], [0., 10.]);
+        assert_eq!(lines, [[30., 0., 55., 10.], [0., 0., 30., 10.]]);
+        lines = original;
+        fit_axis(&mut lines, 0, [0., 200.], [0., 400.]);
+        assert_eq!(lines[0], [200., 20., 300., 40.]);
+    }
+
     #[test]
     fn scroll_tracks_clamp_and_cover_the_entire_document() {
         assert!(track(160., 174., 0., 0.).is_none());

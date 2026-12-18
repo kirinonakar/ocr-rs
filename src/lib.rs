@@ -1,6 +1,7 @@
 //! Shared OCR and document processing library.
 pub mod assets;
 pub mod batch;
+pub mod colors;
 mod document;
 pub mod locale;
 pub use document::{Bar, Block, Cell, Document, Line, Page, Quad, Table, suitable_math};
