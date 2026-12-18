@@ -111,6 +111,7 @@ impl TabGroup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open,
+    PasteImage,
     Folder,
     Install,
     Run,
@@ -172,6 +173,8 @@ pub enum Target {
 
 pub struct Entry {
     pub path: PathBuf,
+    // Keep pasted source bytes available for preview, OCR and export until tab close.
+    clipboard_source: Option<tempfile::TempPath>,
     pub count: usize,
     pub number: usize,
     pub doc: Option<Arc<Document>>,
@@ -188,6 +191,7 @@ impl Entry {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            clipboard_source: None,
             count: 1,
             number: 1,
             doc: None,
@@ -199,6 +203,35 @@ impl Entry {
             undo: None,
         }
     }
+    fn from_clipboard(item: Option<gpui::ClipboardItem>) -> Result<Self> {
+        use std::io::Write;
+        let Some(image) = item
+            .into_iter()
+            .flat_map(|item| item.entries)
+            .find_map(|entry| {
+                let gpui::ClipboardEntry::Image(image) = entry else {
+                    return None;
+                };
+                EXTENSIONS
+                    .contains(&image.format.extension())
+                    .then_some(image)
+            })
+        else {
+            anyhow::bail!(tr(
+                "클립보드에 붙여넣을 수 있는 이미지가 없습니다.",
+                "No supported image on the clipboard.",
+            ));
+        };
+        let mut file = tempfile::Builder::new()
+            .prefix("Clipboard-")
+            .suffix(&format!(".{}", image.format.extension()))
+            .tempfile()?;
+        file.write_all(&image.bytes)?;
+        let mut entry = Self::new(file.path().to_owned());
+        entry.clipboard_source = Some(file.into_temp_path());
+        Ok(entry)
+    }
+
     // A change to the source invalidates the cached translation, never vice versa.
     pub(super) fn invalidate_translation(&mut self) {
         if self.doc.as_ref().is_some_and(|d| d.translated.is_none()) {
@@ -1252,6 +1285,16 @@ impl Workspace {
                 }
             }
             Open | Folder if !busy => self.pick(action, window, cx),
+            PasteImage if !busy => match Entry::from_clipboard(cx.read_from_clipboard()) {
+                Ok(entry) => {
+                    self.selected = self.entries.len();
+                    self.entries.push(entry);
+                    self.repreview(cx);
+                    self.error = false;
+                    self.message = tr("이미지를 붙여넣었습니다.", "Image pasted.").into();
+                }
+                Err(error) => self.fail(error),
+            },
             Remove(i) if !busy && i < self.entries.len() => {
                 forget_password(&self.entries[i].path);
                 self.entries.remove(i);
@@ -1572,6 +1615,7 @@ impl Workspace {
                 Action::Toggle(Menu::Save)
             }
             (true, "c") => Action::Copy,
+            (true, "v") if self.editing.is_none() => Action::PasteImage,
             (true, "z") => Action::Undo,
             (false, "enter") if self.interaction.selection.is_some() => {
                 Action::Retry(self.settings.mode)
@@ -1607,6 +1651,26 @@ fn mcp_config(cli: &Path, models: &Path, toml: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_image_lives_until_tab_closes() -> Result<()> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2).write_to(&mut bytes, image::ImageFormat::Png)?;
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.into_inner());
+        let paste = || Entry::from_clipboard(Some(gpui::ClipboardItem::new_image(&image)));
+        let entry = paste()?;
+        let other = paste()?;
+        let path = entry.path.clone();
+        assert_ne!(path, other.path);
+        assert_eq!(image::image_dimensions(&path)?, (3, 2));
+        drop(entry);
+        assert!(!path.exists());
+        assert!(other.path.exists());
+        let text = gpui::ClipboardItem::new_string("text".into());
+        assert!(Entry::from_clipboard(Some(text)).is_err());
+        assert!(Entry::from_clipboard(None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn close_tabs_relative_to_context_tab() {

@@ -320,6 +320,14 @@ impl Workspace {
             .border_color(rgb(pal.divider))
             .flex_none()
             .child(title(pal, tr("원본", "Original")))
+            .child(square(
+                pal,
+                "paste-image",
+                Action::PasteImage,
+                Icon::Paste,
+                self.busy.is_none(),
+                cx,
+            ))
             .when(self.current().is_some_and(|e| e.undo.is_some()), |r| {
                 r.child(square(
                     pal,

@@ -42,6 +42,7 @@ pub fn title(pal: Palette, text: impl Into<String>) -> Div {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Paste,
     Undo,
     Gear,
     Sun,
@@ -86,6 +87,7 @@ pub enum Icon {
 pub fn icon(which: Icon, size: f32, color: u32) -> Svg {
     use Icon::*;
     let d = match which {
+        Paste => "M9 3h6v4H9zM9 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3M15 5h2a2 2 0 0 1 2 2v1M12 11h9v11h-9z",
         Undo => "M9 4 3 10l6 6M3 10h12a6 6 0 0 1 0 12h-2",
         Gear => {
             "M10 2h4l.8 2.7 2 .9 2.5-1.2 2.1 3.5-2 2v4l2 2-2.1 3.5-2.5-1.2-2 .9L14 22h-4l-.8-2.9-2-.9-2.5 1.2-2.1-3.5 2-2v-4l-2-2 2.1-3.5 2.5 1.2 2-.9ZM16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0"
@@ -295,6 +297,7 @@ pub fn square(
             let (caption, keys) = match action {
                 Action::Toggle(Menu::Interface) => (tr("설정", "Settings"), "Ctrl+,"),
                 Action::Undo => (tr("실행 취소", "Undo"), "Ctrl+Z"),
+                Action::PasteImage => (tr("이미지 붙여넣기", "Paste image"), "Ctrl+V"),
                 Action::Page(-1) => (tr("이전 페이지", "Previous page"), "Page Up"),
                 Action::Page(1) => (tr("다음 페이지", "Next page"), "Page Down"),
                 Action::Zoom(-1) => (tr("축소", "Zoom out"), "Ctrl+-"),

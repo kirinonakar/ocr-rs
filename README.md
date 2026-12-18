@@ -38,6 +38,8 @@ In **Blocks**, **Edit** corrects a block's text (an empty edit removes the block
 
 Choose a target language under **Settings → Translation** and use the **Translate** switch in the toolbar. Turning it on translates existing results without running OCR again; turned off, the original text is shown. Copy and save use the displayed version.
 
+Click the clipboard button beside **Original** or press Ctrl+V outside the text editor to open a copied image in a new tab. Closing the tab removes the temporary image.
+
 Open settings with Ctrl+, to change English/Korean UI and light/dark appearance. Ctrl+O opens files, Ctrl+Shift+O adds a folder, Ctrl+Enter starts OCR, Ctrl+S opens the save menu, and Page Up/Down changes pages. Ctrl+plus, Ctrl+minus and Ctrl+0 control zoom.
 
 ## Command line

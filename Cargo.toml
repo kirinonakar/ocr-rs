@@ -1,6 +1,6 @@
 [package]
 name = "ocr-rs"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2024"
 default-run = "ocr-rs"
 description = "Local document OCR with PaddleOCR-VL and PP-DocLayoutV4"
