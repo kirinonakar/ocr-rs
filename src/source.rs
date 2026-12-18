@@ -17,7 +17,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, PoisonError},
 };
@@ -35,58 +35,48 @@ pub fn supported(path: &Path) -> bool {
 }
 
 enum Content {
-    Pdf(Pdf),
+    Pdf(Arc<Pdf>),
     Image(Vec<u8>),
-    /// Supported archive members, in page order.
-    Archive(Vec<Content>),
+    Archive(Box<Archive>),
 }
 
-impl Content {
-    fn count(&self) -> usize {
-        match self {
-            Self::Pdf(pdf) => pdf.pages().len(),
-            Self::Image(_) => 1,
-            Self::Archive(parts) => parts.iter().map(Self::count).sum(),
-        }
+struct Archive {
+    reader: Mutex<ArchiveReader>,
+    members: Vec<Member>,
+    pages: usize,
+}
+
+struct ArchiveReader {
+    zip: ZipArchive<std::fs::File>,
+    // Reuse a multi-page PDF across consecutive renders.
+    cached_pdf: Option<(usize, Arc<Pdf>)>,
+}
+
+struct Member {
+    index: usize,
+    path: PathBuf,
+    first: usize,
+    pdf: bool,
+}
+
+struct Rendered {
+    image: RgbImage,
+    pdf_page: Option<(Arc<Pdf>, usize)>,
+}
+
+impl Rendered {
+    fn pdf(pdf: Arc<Pdf>, number: usize, dpi: u32) -> Result<Self> {
+        Ok(Self {
+            image: render_pdf(&pdf.pages()[number - 1], dpi)?,
+            pdf_page: Some((pdf, number)),
+        })
     }
 
-    fn render(&self, number: usize, dpi: u32) -> Result<RgbImage> {
-        match self {
-            Self::Pdf(pdf) => render_pdf(&pdf.pages()[number - 1], dpi),
-            Self::Image(bytes) => decode(bytes),
-            Self::Archive(parts) => {
-                let mut rest = number;
-                for part in parts {
-                    let pages = part.count();
-                    if rest <= pages {
-                        return part.render(rest, dpi);
-                    }
-                    rest -= pages;
-                }
-                anyhow::bail!(message!(
-                    "존재하지 않는 페이지 · {number}",
-                    "Page {number} does not exist"
-                ))
-            }
-        }
-    }
-
-    fn pdf_page(&self, number: usize) -> Option<(&Pdf, usize)> {
-        match self {
-            Self::Pdf(pdf) => Some((pdf, number)),
-            Self::Image(_) => None,
-            Self::Archive(parts) => {
-                let mut rest = number;
-                for part in parts {
-                    let pages = part.count();
-                    if rest <= pages {
-                        return part.pdf_page(rest);
-                    }
-                    rest -= pages;
-                }
-                None
-            }
-        }
+    fn image(bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            image: decode(bytes)?,
+            pdf_page: None,
+        })
     }
 }
 
@@ -101,20 +91,9 @@ pub struct Source {
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
-        let bytes = std::fs::read(&path).with_context(|| {
-            message!(
-                "파일 열기 실패 · {}",
-                "Cannot open file · {}",
-                path.display()
-            )
-        })?;
-        ensure!(!bytes.is_empty(), tr("빈 파일입니다", "Empty file"));
-        let mut sha256 = String::with_capacity(64);
-        for b in Sha256::digest(&bytes) {
-            write!(&mut sha256, "{b:02x}")?;
-        }
+        let mut hash = Sha256::new();
         let content = if crate::batch::archive(&path) {
-            read_archive(&path, &bytes).with_context(|| {
+            read_archive(&path, &mut hash).with_context(|| {
                 message!(
                     "압축 파일 열기 실패 · {}",
                     "Cannot open archive · {}",
@@ -122,8 +101,21 @@ impl Source {
                 )
             })?
         } else {
-            parse(&path, bytes, &path)?
+            let bytes = std::fs::read(&path).with_context(|| {
+                message!(
+                    "파일 열기 실패 · {}",
+                    "Cannot open file · {}",
+                    path.display()
+                )
+            })?;
+            ensure!(!bytes.is_empty(), tr("빈 파일입니다", "Empty file"));
+            hash.update(&bytes);
+            parse(&path, bytes)?
         };
+        let mut sha256 = String::with_capacity(64);
+        for b in hash.finalize() {
+            write!(&mut sha256, "{b:02x}")?;
+        }
         Ok(Self {
             content,
             path,
@@ -144,7 +136,11 @@ impl Source {
     }
 
     pub fn count(&self) -> usize {
-        self.content.count()
+        match &self.content {
+            Content::Pdf(pdf) => pdf.pages().len(),
+            Content::Image(_) => 1,
+            Content::Archive(archive) => archive.pages,
+        }
     }
 
     pub fn fingerprint(&self) -> &str {
@@ -158,13 +154,11 @@ impl Source {
         }
     }
 
-    /// PDF backing a page and the page number inside that PDF. Archive members
-    /// can be PDFs, so a page does not always belong to the source PDF itself.
-    pub(crate) fn pdf_page(&self, number: usize) -> Option<(&Pdf, usize)> {
-        self.content.pdf_page(number)
+    pub fn render(&self, number: usize, dpi: u32) -> Result<RgbImage> {
+        Ok(self.render_page(number, dpi)?.image)
     }
 
-    pub fn render(&self, number: usize, dpi: u32) -> Result<RgbImage> {
+    fn render_page(&self, number: usize, dpi: u32) -> Result<Rendered> {
         ensure!(
             (1..=self.count()).contains(&number),
             message!(
@@ -172,22 +166,26 @@ impl Source {
                 "Page {number} does not exist"
             )
         );
-        self.content.render(number, dpi)
+        match &self.content {
+            Content::Pdf(pdf) => Rendered::pdf(pdf.clone(), number, dpi),
+            Content::Image(bytes) => Rendered::image(bytes),
+            Content::Archive(archive) => archive.render(&self.path, number, dpi),
+        }
     }
 }
 
-fn parse(path: &Path, bytes: Vec<u8>, password_path: &Path) -> Result<Content> {
+fn parse(path: &Path, bytes: Vec<u8>) -> Result<Content> {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
         || bytes.starts_with(b"%PDF-")
     {
-        let pdf = open_pdf(bytes, password_path)?;
+        let pdf = open_pdf(bytes, path)?;
         ensure!(
             !pdf.pages().is_empty(),
             tr("페이지가 없는 PDF입니다", "The PDF contains no pages")
         );
-        Ok(Content::Pdf(pdf))
+        Ok(Content::Pdf(Arc::new(pdf)))
     } else {
         if !is_avif(&bytes) {
             image::guess_format(&bytes)
@@ -203,7 +201,10 @@ pub struct PasswordRequired;
 
 impl std::fmt::Display for PasswordRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(tr("암호가 필요한 PDF입니다", "This PDF requires a password"))
+        f.write_str(tr(
+            "암호가 필요한 PDF입니다",
+            "This PDF requires a password",
+        ))
     }
 }
 
@@ -269,8 +270,7 @@ fn open_pdf(bytes: Vec<u8>, path: &Path) -> Result<Pdf> {
     }
 }
 
-/// Members loaded into memory as pages. These bounds stop a crafted archive
-/// from exhausting memory before any page is rendered.
+/// Bound the number and total expanded size of supported members.
 pub(crate) const ARCHIVE_MAX_MEMBERS: usize = 1_000;
 pub(crate) const ARCHIVE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -296,51 +296,42 @@ pub(crate) fn check_archive_limits(path: &Path, members: usize, bytes: u64) -> R
     Ok(())
 }
 
-/// Read every supported archive member as a page source in natural name order.
-fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
-    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+/// Keep the exact bytes we hashed even if the input is replaced during OCR.
+fn read_archive(archive: &Path, hash: &mut Sha256) -> Result<Content> {
+    let mut input = std::fs::File::open(archive)?;
+    let mut snapshot = tempfile::tempfile()?;
+    let mut buf = vec![0; 128 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        snapshot.write_all(&buf[..n])?;
+    }
+    let mut zip = ZipArchive::new(snapshot)?;
     let mut members = Vec::new();
     let mut total = 0u64;
-    for i in 0..zip.len() {
-        let member = zip.by_index(i)?;
+    for index in 0..zip.len() {
+        let member = zip.by_index_data(index)?;
         if !member.is_file() {
             continue;
         }
-        let Some(relative) = member.enclosed_name() else {
+        let Some(path) = member.enclosed_name() else {
             continue;
         };
-        if ignored_member(&relative) || !supported(&relative) {
+        if ignored_member(&path) || !supported(&path) {
             continue;
         }
-        check_archive_limits(
-            archive,
-            members.len() + 1,
-            total.saturating_add(member.size()),
-        )?;
-        let remaining = ARCHIVE_MAX_BYTES - total;
-        let mut data = Vec::new();
-        member
-            .take(remaining + 1)
-            .read_to_end(&mut data)
-            .with_context(|| {
-                message!(
-                    "압축 해제 실패 · {}",
-                    "Cannot extract · {}",
-                    relative.display()
-                )
-            })?;
-        total += data.len() as u64;
+        total = total.saturating_add(member.size());
         check_archive_limits(archive, members.len() + 1, total)?;
-        let content = parse(&relative, data, archive).with_context(|| {
-            message!(
-                "압축 파일 항목 열기 실패 · {}",
-                "Cannot open archive member · {}",
-                relative.display()
-            )
-        })?;
-        members.push((relative.to_string_lossy().to_lowercase(), content));
+        members.push(Member {
+            index,
+            path,
+            first: 0,
+            pdf: false,
+        });
     }
-    members.sort_by(|a, b| natural_cmp(&a.0, &b.0));
     ensure!(
         !members.is_empty(),
         tr(
@@ -348,7 +339,118 @@ fn read_archive(archive: &Path, bytes: &[u8]) -> Result<Content> {
             "The archive contains no PDFs or images"
         )
     );
-    Ok(Content::Archive(members.into_iter().map(|(_, c)| c).collect()))
+    members.sort_by(|a, b| {
+        natural_cmp(
+            &a.path.to_string_lossy().to_lowercase(),
+            &b.path.to_string_lossy().to_lowercase(),
+        )
+    });
+    let mut pages = 0;
+    for m in &mut members {
+        m.first = pages + 1;
+        // Sniff only the signature for images. PDFs need a page count and
+        // password check up front, including PDFs with an image extension.
+        let mut file = zip.by_index(m.index)?;
+        let mut prefix = [0; 5];
+        if m.path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            || (file.size() >= 5 && {
+                file.read_exact(&mut prefix)?;
+                &prefix == b"%PDF-"
+            })
+        {
+            drop(file);
+            let pdf = m.open_pdf(&mut zip, archive)?;
+            m.pdf = true;
+            pages += pdf.pages().len();
+        } else {
+            pages += 1;
+        }
+    }
+    Ok(Content::Archive(Box::new(Archive {
+        reader: Mutex::new(ArchiveReader {
+            zip,
+            cached_pdf: None,
+        }),
+        members,
+        pages,
+    })))
+}
+
+impl Member {
+    fn extract(&self, zip: &mut ZipArchive<std::fs::File>) -> Result<Vec<u8>> {
+        let file = zip.by_index(self.index)?;
+        let size = file.size();
+        let mut data = Vec::new();
+        file.take(size + 1)
+            .read_to_end(&mut data)
+            .with_context(|| {
+                message!(
+                    "압축 해제 실패 · {}",
+                    "Cannot extract · {}",
+                    self.path.display()
+                )
+            })?;
+        ensure!(
+            data.len() as u64 == size,
+            message!(
+                "압축 항목 크기 불일치 · {}",
+                "Archive member size mismatch · {}",
+                self.path.display()
+            )
+        );
+        Ok(data)
+    }
+
+    fn open_pdf(&self, zip: &mut ZipArchive<std::fs::File>, archive: &Path) -> Result<Pdf> {
+        let pdf = open_pdf(self.extract(zip)?, archive).with_context(|| {
+            message!(
+                "압축 파일 항목 열기 실패 · {}",
+                "Cannot open archive member · {}",
+                self.path.display()
+            )
+        })?;
+        ensure!(
+            !pdf.pages().is_empty(),
+            tr("페이지가 없는 PDF입니다", "The PDF contains no pages")
+        );
+        Ok(pdf)
+    }
+}
+
+impl Archive {
+    fn render(&self, path: &Path, number: usize, dpi: u32) -> Result<Rendered> {
+        let m = &self.members[self.members.partition_point(|m| m.first <= number) - 1];
+        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader
+            .cached_pdf
+            .as_ref()
+            .is_some_and(|(index, _)| *index != m.index)
+        {
+            reader.cached_pdf = None;
+        }
+        if !m.pdf {
+            let data = m.extract(&mut reader.zip)?;
+            drop(reader);
+            return Rendered::image(&data).with_context(|| {
+                message!(
+                    "압축 파일 항목 열기 실패 · {}",
+                    "Cannot open archive member · {}",
+                    m.path.display()
+                )
+            });
+        }
+        let pdf = if let Some((_, pdf)) = &reader.cached_pdf {
+            pdf.clone()
+        } else {
+            let pdf = Arc::new(m.open_pdf(&mut reader.zip, path)?);
+            reader.cached_pdf = Some((m.index, pdf.clone()));
+            pdf
+        };
+        drop(reader);
+        Rendered::pdf(pdf, number - m.first + 1, dpi)
+    }
 }
 
 /// Compare archive member names so runs of digits sort by numeric value, which
@@ -363,10 +465,7 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
             let order = {
                 let a_num = trim_zeros(&a[..a_run]);
                 let b_num = trim_zeros(&b[..b_run]);
-                a_num
-                    .len()
-                    .cmp(&b_num.len())
-                    .then_with(|| a_num.cmp(b_num))
+                a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num))
             };
             if order != Ordering::Equal {
                 return order;
@@ -498,6 +597,20 @@ pub(crate) fn pixel_to_pdf(page: &PdfPage<'_>, dpi: u32) -> Result<Affine> {
     )
 }
 
+fn fallback_font(file: &'static str) -> Option<Arc<Vec<u8>>> {
+    // Only the six fixed Windows font names below can enter this cache.
+    static FONTS: LazyLock<Mutex<HashMap<&'static str, Arc<Vec<u8>>>>> =
+        LazyLock::new(Default::default);
+    let mut fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(data) = fonts.get(file) {
+        return Some(data.clone());
+    }
+    let windows = std::env::var_os("WINDIR")?;
+    let data = Arc::new(std::fs::read(PathBuf::from(windows).join("Fonts").join(file)).ok()?);
+    fonts.insert(file, data.clone());
+    Some(data)
+}
+
 /// Use identical fallback glyph outlines for rendering and text masking.
 pub(crate) fn pdf_interpreter_settings() -> InterpreterSettings {
     InterpreterSettings {
@@ -522,11 +635,8 @@ pub(crate) fn pdf_interpreter_settings() -> InterpreterSettings {
                         CidFamily::AdobeCNS1 => Some("msjh.ttc"),
                         _ => None,
                     });
-                if let Some(file) = file
-                    && let Some(windows) = std::env::var_os("WINDIR")
-                    && let Ok(data) = std::fs::read(PathBuf::from(windows).join("Fonts").join(file))
-                {
-                    return Some((Arc::new(data), 0));
+                if let Some(data) = file.and_then(fallback_font) {
+                    return Some((data, 0));
                 }
                 Some(f.pick_standard_font().get_font_data())
             }
@@ -653,8 +763,11 @@ impl Source {
             "Loading page {number} of {}",
             self.count()
         ));
-        let mut image = self.render(number, dpi)?;
-        let glyphs = if let Some((pdf, page_number)) = self.pdf_page(number) {
+        let Rendered {
+            mut image,
+            pdf_page,
+        } = self.render_page(number, dpi)?;
+        let glyphs = if let Some((pdf, page_number)) = pdf_page {
             let page = &pdf.pages()[page_number - 1];
             let glyphs = crate::pdf_text::Glyphs::read(
                 page,
@@ -733,6 +846,73 @@ mod tests {
         );
         assert!(source.render(3, 72).is_err());
         assert!(source.pdf().is_none());
+    }
+
+    #[test]
+    fn fallback_font_shares_file_bytes() {
+        let Some(windows) = std::env::var_os("WINDIR") else {
+            return;
+        };
+        for file in ["malgun.ttf", "YuGothR.ttc"] {
+            if Path::new(&windows).join("Fonts").join(file).is_file() {
+                let first = fallback_font(file).unwrap();
+                assert!(Arc::ptr_eq(&first, &fallback_font(file).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn archive_lazy_pages_preserve_snapshot_and_reuse_pdf() -> Result<()> {
+        use lopdf::{Document, Object, dictionary};
+        let mut pdf = Document::with_version("1.7");
+        let tree = pdf.new_object_id();
+        let mut kids = Vec::new();
+        for width in [20, 40] {
+            let page = pdf.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree,
+                "MediaBox" => vec![0.into(), 0.into(), width.into(), 30.into()],
+            });
+            kids.push(Object::Reference(page));
+        }
+        pdf.set_object(
+            tree,
+            dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => 2},
+        );
+        let root = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => tree});
+        pdf.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes)?;
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("mixed.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path)?);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for name in ["10.pdf", "2.png"] {
+            writer.start_file(name, options)?;
+            writer.write_all(&bytes)?;
+        }
+        writer.start_file("3.png", options)?;
+        writer.write_all(b"broken image")?;
+        writer.finish()?;
+        let source = Source::open(&path)?;
+        std::fs::write(&path, b"replaced")?;
+        assert_eq!(source.count(), 5);
+        let first = source.render_page(1, 72)?.pdf_page.unwrap().0;
+        let (second, local) = source.render_page(2, 72)?.pdf_page.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(local, 2);
+        assert!(
+            source
+                .render(3, 72)
+                .unwrap_err()
+                .to_string()
+                .contains("3.png")
+        );
+        assert_eq!(Arc::strong_count(&first), 2);
+        assert_eq!(source.render(5, 72)?.dimensions(), (40, 30));
+        assert_eq!(source.render(4, 72)?.dimensions(), (20, 30));
+        Ok(())
     }
 
     #[test]
