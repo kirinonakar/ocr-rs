@@ -29,6 +29,27 @@ fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+// A page-wide read can join several runs from a crop. Replacing just the
+// run under its midpoint would repeat the others and lose their geometry.
+fn matches_multiple_runs(spot: &Line, lines: &[Line]) -> bool {
+    if lines.len() < 2 {
+        return false;
+    }
+    let mut covered = lines.iter().filter(|line| {
+        inside(spot.quad, line.quad.point(0.5, 0.5))
+            && spot.quad.overlap(line.quad) > 0.6 * line.quad.area()
+    });
+    let (Some(first), Some(second)) = (covered.next(), covered.next()) else {
+        return false;
+    };
+    [first, second]
+        .into_iter()
+        .chain(covered)
+        .flat_map(|line| line.text.chars())
+        .filter(|c| !c.is_whitespace())
+        .eq(spot.text.chars().filter(|c| !c.is_whitespace()))
+}
+
 fn merge_line(local: &Line, spots: &[Line]) -> Option<Vec<Line>> {
     let mut parts = spots
         .iter()
@@ -129,7 +150,8 @@ pub(super) fn verify_conflicts(
             continue;
         }
         let mut changed = false;
-        for local in &mut block.lines {
+        for index in 0..block.lines.len() {
+            let local = &block.lines[index];
             if budget == 0 {
                 break;
             }
@@ -142,6 +164,7 @@ pub(super) fn verify_conflicts(
                 || local.quad.overlap(p.quad) < 0.6 * local.quad.area().max(p.quad.area())
                 || compact(&local.text) == compact(&p.text)
                 || p.text.chars().count() < 2
+                || matches_multiple_runs(p, &block.lines)
             {
                 continue;
             }
@@ -149,6 +172,7 @@ pub(super) fn verify_conflicts(
             if let Some(check) = read(p.quad)?
                 && compact(&check) == compact(&p.text)
             {
+                let local = &mut block.lines[index];
                 local.text.clone_from(&p.text);
                 local.quad = p.quad;
                 local.estimated = false;
@@ -181,7 +205,7 @@ pub(super) fn combine(page: &mut Page, spots: &[Line], boxes: &[Quad], complete:
         .take(2)
         .count();
     page.blocks.retain_mut(|block| {
-        let nearby = spots
+        let mut nearby = spots
             .iter()
             .filter(|l| inside(block.quad, l.quad.point(0.5, 0.5)))
             .cloned()
@@ -248,6 +272,7 @@ pub(super) fn combine(page: &mut Page, spots: &[Line], boxes: &[Quad], complete:
         ) {
             return true;
         }
+        nearby.retain(|spot| !matches_multiple_runs(spot, &block.lines));
         let mut changed = false;
         block.lines = block
             .lines
@@ -375,6 +400,23 @@ mod tests {
         assert_eq!(p.blocks.len(), 3);
         combine(&mut p, &spots, &boxes, true);
         assert_eq!(p.blocks.len(), 2);
+    }
+
+    #[test]
+    fn joined_page_read_preserves_separate_runs_and_repeated_words() {
+        let mut p = page();
+        let b = &mut p.blocks[1];
+        b.lines = vec![line("Go", 10., 30., 14.), line("Go home", 28., 30., 82.)];
+        refine::update_text(b);
+        let spots = [line("Go Go home", 11., 31., 99.)];
+        verify_conflicts(&mut p, &spots, |_| panic!("runs already agree")).unwrap();
+        combine(&mut p, &spots, &[], true);
+        let b = &p.blocks[1];
+        assert_eq!(b.text, "Go Go home");
+        assert_eq!(b.markdown, b.text);
+        assert_eq!(b.lines.len(), 2);
+        assert_eq!(b.lines[1].text, "Go home");
+        assert_eq!(b.lines[1].quad, Quad::rect(28., 30., 82., 12.));
     }
 
     #[test]
