@@ -89,7 +89,7 @@ fn preview_wraps_with_one_font_size_and_keeps_manual_breaks() -> Result<()> {
         let mut previous = usize::MAX;
         for width in [110., 560.] {
             let (spacing, lines) = super::positioned::fit_paragraph(
-                text.into(), s.output_font(), width, 180., 0x152339, w,
+                text.into(), s.output_font(), width, 180., 0x152339, f32::INFINITY, 1.3, w,
             );
             assert_eq!(lines.len(), 4);
             assert!(lines[1].text.is_empty());

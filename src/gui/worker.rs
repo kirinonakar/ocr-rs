@@ -43,6 +43,7 @@ pub enum Event {
     Files(Vec<PathBuf>),
     Start(usize),
     Page(usize, Document),
+    TranslatedPage(usize, Page),
     Result(usize, Result<Arc<Document>>),
     Finish(Result<String>),
 }
@@ -428,7 +429,9 @@ impl Work {
                 for (index, source) in documents {
                     control.check()?;
                     let mut translated = (*source).clone();
-                    session.translate_document(&mut translated, &target, control)?;
+                    session.translate_with_pages(&mut translated, &target, control, |page| {
+                        let _ = events.send(Event::TranslatedPage(index, page.clone()));
+                    })?;
                     control.check()?;
                     warnings += translated
                         .pages
@@ -626,7 +629,14 @@ impl Work {
                                     assets.context(tr("모델 준비 실패", "Model not ready"))?;
                                 let session = translation
                                     .get_or_insert_with(|| Session::new(assets, settings.device));
-                                session.translate_document(&mut tail, target, control)?;
+                                session.translate_with_pages(
+                                    &mut tail,
+                                    target,
+                                    control,
+                                    |page| {
+                                        let _ = events.send(Event::TranslatedPage(i, page.clone()));
+                                    },
+                                )?;
                             }
                             control.check()?;
                             Ok(tail)
@@ -736,6 +746,43 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires the installed Hy-MT3 model and runtime"]
+    fn translation_sends_each_page_before_the_document() -> Result<()> {
+        let assets = Assets::new(None)?;
+        let doc = Document {
+            source: "test.pdf".into(),
+            source_sha256: String::new(),
+            total_pages: 2,
+            dpi: 144,
+            model: "test",
+            backend: String::new(),
+            translated: None,
+            pages: (1..=2)
+                .map(|number| Page {
+                    number,
+                    width: 400,
+                    height: 300,
+                    blocks: vec![],
+                    preserve_pdf_text: false,
+                    warnings: vec![],
+                })
+                .collect(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        Work::Translate {
+            documents: vec![(3, Arc::new(doc))],
+            target: Default::default(),
+            device: Device::Auto,
+        }
+        .run(None, Some(&assets), &mut None, &Control::default(), &tx)?;
+        for n in 1..=2 {
+            assert!(matches!(rx.try_recv(), Ok(Event::TranslatedPage(3, p)) if p.number == n));
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Result(3, Ok(d))) if d.translated.is_some()));
+        Ok(())
+    }
 
     #[test]
     fn translation_batch_never_exports_a_pending_original_on_failure() -> Result<()> {

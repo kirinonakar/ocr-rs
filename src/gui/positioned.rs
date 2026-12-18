@@ -69,6 +69,8 @@ impl Span {
 
 /// Shape one region at a common size, preserving explicit line breaks.
 struct Paragraph {
+    font_limit: f32,
+    leading: f32,
     ink: u32,
     bold: bool,
     text: SharedString,
@@ -96,8 +98,16 @@ impl Paragraph {
         if self.bold {
             face.weight = FontWeight::BOLD;
         }
-        let (spacing, lines) =
-            fit_paragraph(self.text.clone(), face, width, height, self.ink, window);
+        let (spacing, lines) = fit_paragraph(
+            self.text.clone(),
+            face,
+            width,
+            height,
+            self.ink,
+            self.font_limit * sy,
+            self.leading,
+            window,
+        );
         let mut at = origin + point(px(x * sx), px(y * sy));
         let area = gpui::Bounds::new(at, gpui::size(px(width), px(height)));
         window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
@@ -115,6 +125,8 @@ pub(super) fn fit_paragraph(
     width: f32,
     height: f32,
     ink: u32,
+    font_limit: f32,
+    leading: f32,
     window: &mut Window,
 ) -> (gpui::Pixels, Vec<WrappedLine>) {
     let run = [TextRun {
@@ -125,7 +137,6 @@ pub(super) fn fit_paragraph(
         underline: None,
         strikethrough: None,
     }];
-    const LINE_HEIGHT: f32 = 1.3;
     let shape = |size: f32, window: &mut Window| -> Vec<WrappedLine> {
         window
             .text_system()
@@ -134,14 +145,14 @@ pub(super) fn fit_paragraph(
             .unwrap_or_default()
     };
     let total_height = |lines: &[WrappedLine], size: f32| -> f32 {
-        let spacing = px(size * LINE_HEIGHT);
+        let spacing = px(size * leading);
         lines
             .iter()
             .map(|line| f32::from(line.size(spacing).height))
             .sum()
     };
     let mut low = 1.0f32;
-    let mut high = width.min(height / LINE_HEIGHT).max(1.);
+    let mut high = width.min(height / leading).min(font_limit).max(1.);
     let mut chosen: Option<(f32, Vec<WrappedLine>)> = None;
     for _ in 0..12 {
         let mid = (low + high) * 0.5;
@@ -154,7 +165,7 @@ pub(super) fn fit_paragraph(
         }
     }
     let (size, lines) = chosen.unwrap_or_else(|| (1., shape(1., window)));
-    let spacing = px(size * LINE_HEIGHT);
+    let spacing = px(size * leading);
     (spacing, lines)
 }
 
@@ -305,10 +316,7 @@ fn rect(q: Quad, sx: f32, sy: f32) -> Div {
 impl Workspace {
     pub fn positioned(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let pal = self.ui.theme.palette();
-        let translated = self
-            .current()
-            .and_then(|entry| entry.doc.as_ref())
-            .is_some_and(|doc| doc.translated.is_some());
+        let translated = self.current().is_some_and(|entry| entry.page_translated());
         let Some(page) = self.page() else {
             return div();
         };
@@ -359,6 +367,7 @@ impl Workspace {
         let mut clicks = Vec::new();
         let mut handles = Vec::new();
         let number = page.number;
+        let reference_limit = page.reference_font_limit();
         for (index, block) in page.blocks.iter().enumerate() {
             let original = block.background_mask();
             let colors::Colors { paper: fill, ink } = sample(block.quad).unwrap_or(colors::DEFAULT);
@@ -449,6 +458,8 @@ impl Workspace {
             let bold = matches!(block.kind.as_str(), "doc_title" | "paragraph_title");
             if paragraph.is_some() {
                 paragraphs.push(Paragraph {
+                    font_limit: block.font_limit(reference_limit),
+                    leading: block.paragraph_leading(),
                     ink,
                     bold,
                     text: block.text.replace("\r\n", "\n").replace('\t', " ").into(),

@@ -330,6 +330,22 @@ impl Block {
         )
     }
 
+    pub fn is_reference(&self) -> bool {
+        matches!(self.kind.as_str(), "reference" | "reference_content")
+    }
+
+    pub fn paragraph_leading(&self) -> f32 {
+        if self.is_reference() { 1.2 } else { 1.3 }
+    }
+
+    pub fn font_limit(&self, reference_limit: f32) -> f32 {
+        if self.is_reference() {
+            reference_limit
+        } else {
+            f32::INFINITY
+        }
+    }
+
     pub fn is_formula(&self) -> bool {
         matches!(self.kind.as_str(), "display_formula" | "inline_formula")
     }
@@ -391,6 +407,25 @@ pub struct Page {
 }
 
 impl Page {
+    /// A shared size ceiling for bibliography columns. Each renderer can still
+    /// shrink further when the selected font needs more room.
+    pub fn reference_font_limit(&self) -> f32 {
+        let mut sizes = self
+            .blocks
+            .iter()
+            .filter(|b| b.is_reference() && b.quad.valid() && !b.text.trim().is_empty())
+            .map(|b| {
+                let (w, h) = b.quad.dimensions();
+                // fit_size reserves space for word wrapping and rounds down.
+                // Give the real font measurement room to use that space.
+                crate::inline::fit_size(&b.text, w, h, b.paragraph_leading()) * 1.10
+            })
+            .collect::<Vec<_>>();
+        sizes.sort_by(f32::total_cmp);
+        // Ignore unusually cramped outliers on pages with many separate entries.
+        sizes.get(sizes.len() / 4).copied().unwrap_or(f32::INFINITY)
+    }
+
     pub fn markdown(&self) -> String {
         self.blocks
             .iter()

@@ -22,7 +22,6 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 
 const INK: u32 = DEFAULT.ink;
-const LINE_HEIGHT: f32 = 1.3;
 
 type WrapToken = (String, Vec<u16>);
 
@@ -311,9 +310,16 @@ impl Canvas {
     }
 
     /// Wrapped horizontal paragraph with one font size for the entire region.
-    /// The size is fitted with the preview's 1.3 line spacing and rows are drawn
+    /// The size is fitted with the preview's line spacing and rows are drawn
     /// one by one, so the saved text matches what is on screen.
-    fn paragraph(&mut self, text: &str, bounds: [f32; 4], bold: bool) {
+    fn paragraph(
+        &mut self,
+        text: &str,
+        bounds: [f32; 4],
+        bold: bool,
+        font_limit: f32,
+        leading: f32,
+    ) {
         let [x, y, r, b] = bounds;
         let (width, height) = (r - x, b - y);
         if width < 1. || height < 1. || text.is_empty() {
@@ -333,13 +339,13 @@ impl Canvas {
             })
             .collect();
         let mut low = 1.0f32;
-        let mut high = width.min(height).max(1.);
+        let mut high = width.min(height).min(font_limit).max(1.);
         let mut chosen = 1.0f32;
         for _ in 0..12 {
             let mid = (low + high) * 0.5;
             self.select(mid, bold);
             let count = self.wrap(&paragraphs, width).len() as f32;
-            if count * LINE_HEIGHT * mid <= height + 0.5 {
+            if count * leading * mid <= height + 0.5 {
                 chosen = mid;
                 low = mid;
             } else {
@@ -347,7 +353,7 @@ impl Canvas {
             }
         }
         let cell = self.select(chosen, bold);
-        let spacing = chosen * LINE_HEIGHT;
+        let spacing = chosen * leading;
         let lines = self.wrap(&paragraphs, width);
         for (index, line) in lines.iter().enumerate() {
             let wide: Vec<u16> = line.encode_utf16().collect();
@@ -465,6 +471,7 @@ fn render(
         .map(|image| PageColors::new(image, page));
     let sample = |q| colors.as_ref().map_or(DEFAULT, |c| c.sample(q));
     let translated = doc.translated.is_some();
+    let reference_limit = page.reference_font_limit();
     let frame = Quad::rect(0., 0., page.width as f32, page.height as f32);
     if background && colors.is_none() {
         for block in &page.blocks {
@@ -501,7 +508,13 @@ fn render(
             canvas.fill(bx, by, br - bx, bb - by, bar.color);
         }
         if paragraph.is_some() {
-            canvas.paragraph(&block.text, [x, y, r, b], bold);
+            canvas.paragraph(
+                &block.text,
+                [x, y, r, b],
+                bold,
+                block.font_limit(reference_limit),
+                block.paragraph_leading(),
+            );
             continue;
         }
         if let Some(grid) = &block.table {

@@ -101,6 +101,7 @@ fn write_with_options(
             r#"<article data-page="{}"{attr} style="aspect-ratio:{w}/{h}">"#,
             page.number
         )?;
+        let reference_limit = page.reference_font_limit();
         for block in &page.blocks {
             if !block.quad.valid() {
                 continue;
@@ -150,7 +151,7 @@ fn write_with_options(
                 )?;
             }
             if paragraph.is_some() {
-                write_merged(&block.text, quad, out)?;
+                write_merged(block, quad, reference_limit, out)?;
             } else {
                 for span in &block.lines {
                     if !mixed(span, block.quad, block.is_formula(), math.as_ref(), out)? {
@@ -234,7 +235,13 @@ fn placement(q: Quad, parent: Quad) -> String {
     )
 }
 
-fn write_merged(text: &str, quad: Quad, out: &mut impl Write) -> Result<()> {
+fn write_merged(
+    block: &Block,
+    quad: Quad,
+    reference_limit: f32,
+    out: &mut impl Write,
+) -> Result<()> {
+    let text = &block.text;
     if text.is_empty() {
         return Ok(());
     }
@@ -245,10 +252,15 @@ fn write_merged(text: &str, quad: Quad, out: &mut impl Write) -> Result<()> {
     }
     // Fit the wrapped text into the block; the browser script fine-tunes it
     // once the real fonts are available.
-    let size = crate::inline::fit_size(text, w, h, 1.3);
+    let leading = block.paragraph_leading();
+    let size = if block.is_reference() {
+        reference_limit.min(h / leading)
+    } else {
+        crate::inline::fit_size(text, w, h, leading)
+    };
     write!(
         out,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="left:0%;top:0%;width:100%;height:100%" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" class="merged" style="width:100%;height:100%;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.3;font-size:{size:.3}px">{}</div></foreignObject></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" class="line" style="left:0%;top:0%;width:100%;height:100%" viewBox="0 0 {w:.3} {h:.3}" preserveAspectRatio="none"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" class="merged" style="width:100%;height:100%;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;line-height:{leading};font-size:{size:.3}px">{}</div></foreignObject></svg>"#,
         escape(text)
     )?;
     writeln!(out)?;

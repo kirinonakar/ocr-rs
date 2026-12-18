@@ -397,6 +397,16 @@ impl Translator {
         target: &Target,
         control: &Control,
     ) -> Result<()> {
+        self.document_with_pages(doc, target, control, |_| {})
+    }
+
+    fn document_with_pages(
+        &mut self,
+        doc: &mut Document,
+        target: &Target,
+        control: &Control,
+        mut ready: impl FnMut(&Page),
+    ) -> Result<()> {
         for page in &mut doc.pages {
             control.check()?;
             group_vertical_paragraphs(&mut page.blocks, None);
@@ -413,6 +423,7 @@ impl Translator {
                 ));
                 translate_block(self, block, index + 1, &mut page.warnings, target, control)?;
             }
+            ready(page);
         }
         control.check()?;
         doc.translated = Some(target.clone());
@@ -619,7 +630,7 @@ fn translate_block(
             control.status(&warning);
             warnings.push(warning);
             Ok(())
-        })
+        }).map(|text| crate::math::translated_inline(&text))
     };
     if block.table.is_some() {
         return translate_cells(block, control, translate);
@@ -628,6 +639,36 @@ fn translate_block(
         return translate_labels(block, control, translate);
     }
     translate_region(block, translate)
+}
+
+/// Translation can retain physical line breaks in just some entries. Let
+/// each numbered entry wrap as one paragraph, before any manual corrections.
+fn reflow_references(text: String) -> String {
+    static ENTRY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:\[\d+\]|\d+[.)])\s+").unwrap()
+    });
+    if text.lines().filter(|s| ENTRY.is_match(s.trim_start())).take(2).count() < 2 {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            if ENTRY.is_match(line) {
+                out.push('\n');
+            } else if !out.ends_with('-') {
+                out.push(' ');
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+#[test]
+fn wrap_only_within_numbered_references() {
+    assert_eq!(reflow_references("25. Author\nTitle\n2020; 5: 2.\n26. Next\nentry".into()),
+        "25. Author Title 2020; 5: 2.\n26. Next entry");
+    assert_eq!(reflow_references("Author\nAnother author".into()), "Author\nAnother author");
 }
 
 /// One request carries the whole region so the model keeps the context of the
@@ -646,6 +687,11 @@ fn translate_region(
         return Ok(());
     }
     let translated = translate(&original)?;
+    let translated = if block.is_reference() {
+        reflow_references(translated)
+    } else {
+        translated
+    };
     if translated.is_empty() {
         return Ok(());
     }
@@ -1013,6 +1059,16 @@ impl Session {
         control: &Control,
     ) -> Result<()> {
         self.get(control)?.document(doc, target, control)
+    }
+
+    pub fn translate_with_pages(
+        &mut self,
+        doc: &mut Document,
+        target: &Target,
+        control: &Control,
+        ready: impl FnMut(&Page),
+    ) -> Result<()> {
+        self.get(control)?.document_with_pages(doc, target, control, ready)
     }
 
     /// Translate a single page, e.g. after re-recognizing a region or page.

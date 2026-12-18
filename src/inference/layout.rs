@@ -214,10 +214,7 @@ impl Layout {
             // A paragraph and all of its individual lines can be returned
             // together. IoU alone cannot suppress this kind of duplicate.
             if region.mode == Mode::Spotting
-                && candidates.iter().any(|other| {
-                    let (inside, outer) = overlap(region, other);
-                    other.kind == region.kind && outer > area * 1.10 && inside > area * 0.93
-                })
+                && candidates.iter().any(|other| nested_text(region, other))
             {
                 continue;
             }
@@ -291,6 +288,36 @@ impl Layout {
             );
         }
     }
+}
+
+// Layout can return both a complete bibliography column and individual
+// entries inside it. Keep the column, including entries lacking a child box.
+fn nested_text(region: &Region, other: &Region) -> bool {
+    let (inside, outer) = overlap(region, other);
+    let area = region.quad.area();
+    (region.kind == other.kind || (region.kind == "reference_content" && other.kind == "reference"))
+        && outer > area * 1.10
+        && inside > area * 0.93
+}
+
+#[test]
+fn bibliography_keeps_columns_and_standalone_entries() {
+    let column = Region {
+        kind: "reference",
+        quad: Quad::rect(10., 10., 200., 500.),
+        mode: Mode::Spotting,
+        query: 0,
+        score: None,
+    };
+    let mut entry = Region {
+        kind: "reference_content",
+        quad: Quad::rect(12., 30., 198., 50.),
+        ..column
+    };
+    assert!(nested_text(&entry, &column));
+    assert!(!nested_text(&column, &entry));
+    entry.quad = Quad::rect(220., 30., 198., 50.);
+    assert!(!nested_text(&entry, &column));
 }
 
 fn overlap(a: &Region, b: &Region) -> (f32, f32) {

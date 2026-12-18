@@ -8,6 +8,72 @@ pub enum Run<'a> {
     Math(&'a str),
 }
 
+/// Render simple translated measurements and citations as Unicode before
+/// wrapping the paragraph. Leave complex TeX to the math renderer.
+pub(crate) fn translated_inline(text: &str) -> String {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\{1,2}\((.*?)\\{1,2}\)|\$([^$\n]+)\$|\^\{([0-9]+(?:\s*[–,−-]\s*[0-9]+)*)\}|(?i:<sup>([0-9]+)</sup>)").unwrap()
+    });
+    static EXP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\^(?:\{([-+]?[0-9]+)\}|([0-9]))").unwrap());
+    static UNIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\(?:mathrm|text)\{([a-zA-Zµμ]+)\}").unwrap());
+    let raised = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '0'..='9' => {
+                    ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][c as usize - '0' as usize]
+                }
+                '-' | '−' | '–' => '⁻',
+                '+' => '⁺',
+                _ => c,
+            })
+            .collect()
+    };
+    TOKEN
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            if let Some(n) = caps.get(3).or_else(|| caps.get(4)) {
+                return raised(n.as_str());
+            }
+            let tex = caps.get(1).or_else(|| caps.get(2)).unwrap().as_str();
+            if caps.get(2).is_some() && !tex.contains(['\\', '^']) {
+                return caps[0].to_owned();
+            }
+            let normalized = tex.replace(r"\\", r"\");
+            let simple = UNIT
+                .replace_all(&normalized, "$1")
+                .replace(r"\times", "×")
+                .replace(r"\,", " ")
+                .replace('~', " ");
+            let simple = EXP.replace_all(&simple, |e: &regex::Captures<'_>| {
+                raised(e.get(1).or_else(|| e.get(2)).unwrap().as_str())
+            });
+            if simple.contains(['\\', '{', '}', '^', '_'])
+                || !tex.contains(|c: char| c.is_ascii_digit())
+            {
+                return caps[0].to_owned();
+            }
+            simple.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .into_owned()
+}
+
+#[test]
+fn translated_measurements_and_citations() {
+    assert_eq!(
+        translated_inline(
+            r"동료들은^{19} \\( 0.7 \times 0.7 \times 0.7 \\, mm^3 \\)과 \( 3 \, cm \)"
+        ),
+        "동료들은¹⁹ 0.7 × 0.7 × 0.7 mm³과 3 cm"
+    );
+    assert_eq!(
+        translated_inline(r"$3\,\mathrm{mm}^{2}$ <sup>47</sup>"),
+        "3 mm² ⁴⁷"
+    );
+    assert_eq!(translated_inline("$20 to $30"), "$20 to $30");
+    assert_eq!(translated_inline(r"\(\frac{1}{2}\)"), r"\(\frac{1}{2}\)");
+}
+
 pub fn runs(s: &str, formula: bool) -> Vec<Run<'_>> {
     static MATH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)\\\((.*?)\\\)|\\\[(.*?)\\\]|\$\$(.*?)\$\$|\$([^$\n]+)\$").unwrap()

@@ -181,6 +181,8 @@ pub struct Entry {
     pub doc: Option<Arc<Document>>,
     // The other version is kept in memory only, with its own edit history.
     alternate: Option<Arc<Document>>,
+    // Preview only. Keep the original intact for retry and export.
+    translating: Vec<Page>,
     alternate_undo: Option<(usize, Page)>,
 
     pub error: Option<String>,
@@ -197,6 +199,7 @@ impl Entry {
             number: 1,
             doc: None,
             alternate: None,
+            translating: Vec::new(),
             alternate_undo: None,
 
             error: None,
@@ -272,6 +275,7 @@ impl Entry {
     }
 
     fn finish_document(&mut self, doc: Arc<Document>) {
+        self.translating.clear();
         self.count = doc.total_pages;
         // Page events contain the unmodified OCR pages, including resumed pages.
         self.alternate = self.doc.take().filter(|d| {
@@ -315,8 +319,14 @@ impl Entry {
             .to_string()
     }
     pub fn page(&self) -> Option<&Page> {
-        let pages = &self.doc.as_ref()?.pages;
-        pages.get(self.number - 1)
+        self.translating
+            .get(self.number - 1)
+            .or_else(|| self.doc.as_ref()?.pages.get(self.number - 1))
+    }
+
+    pub fn page_translated(&self) -> bool {
+        self.translating.get(self.number - 1).is_some()
+            || self.doc.as_ref().is_some_and(|doc| doc.translated.is_some())
     }
 }
 
@@ -697,6 +707,14 @@ impl Workspace {
                     e.receive_page(p);
                 }
             }
+            Event::TranslatedPage(i, page) => {
+                if let Some(e) = self.entries.get_mut(i) {
+                    if self.selected == i && e.number == page.number {
+                        self.selected_block = None;
+                    }
+                    e.translating.push(page);
+                }
+            }
             Event::Result(i, result) => {
                 let mut ask = None;
                 if let Some(e) = self.entries.get_mut(i) {
@@ -740,6 +758,7 @@ impl Workspace {
                 self.progress = None;
                 for e in &mut self.entries {
                     e.running = false;
+                    e.translating.clear();
                 }
                 if cancelled {
                     self.error = false;
@@ -1725,6 +1744,23 @@ mod tests {
                 warnings: vec![],
             }],
         }
+    }
+
+    #[test]
+    fn translation_preview_falls_back_to_source_until_each_page_arrives() {
+        let mut entry = Entry::new("document.pdf".into());
+        entry.receive_page(page(1));
+        entry.receive_page(page(2));
+        let mut first = page(1).pages.remove(0);
+        first.width = 500;
+        entry.translating.push(first);
+        assert!(entry.page_translated());
+        assert_eq!(entry.page().unwrap().width, 500);
+        assert!(!entry.complete(Some(&LanguageTarget::default())));
+        entry.number = 2;
+        assert!(!entry.page_translated());
+        assert_eq!(entry.page().unwrap().number, 2);
+        assert_eq!(entry.doc.as_ref().unwrap().pages[0].width, 400);
     }
 
     #[test]
