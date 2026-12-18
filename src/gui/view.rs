@@ -385,7 +385,7 @@ impl Workspace {
                 .min_w(px(0.))
                 .truncate(),
             )
-            .when_some(self.preview.as_ref(), |d, p| {
+            .when_some(self.displayed_preview(), |d, p| {
                 d.child(label(format!("{} × {} px", p.width, p.height), 12., pal.muted).flex_none())
                     .child(separator(pal))
             })

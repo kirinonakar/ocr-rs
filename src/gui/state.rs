@@ -377,6 +377,8 @@ pub struct Workspace {
     pub html_background: bool,
     pub interaction: Interaction,
     pub preview: Option<Preview>,
+    // Display only. Never use the previous raster for the new page's OCR or selection.
+    previous_preview: Option<Preview>,
     pub preview_error: Option<String>,
     pub zoom: i32, // 0 is fit page, otherwise percent of original width
     pub preview_scroll: ScrollHandle,
@@ -475,6 +477,7 @@ impl Workspace {
             html_background: true,
             interaction: Interaction::default(),
             preview: None,
+            previous_preview: None,
             preview_error: None,
             zoom: 0,
             preview_scroll: ScrollHandle::new(),
@@ -640,6 +643,7 @@ impl Workspace {
                 if ticket != self.ticket {
                     return;
                 }
+                self.clear_previous_preview(cx);
                 match result {
                     Ok(preview) => {
                         self.verifying = None;
@@ -842,7 +846,24 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The raster currently on screen, including during a pending page turn.
+    pub fn displayed_preview(&self) -> Option<&Preview> {
+        self.preview.as_ref().or(self.previous_preview.as_ref())
+    }
+
+    fn clear_previous_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.previous_preview.take() {
+            cx.drop_image(old.image, None);
+        }
+    }
+
     fn repreview(&mut self, cx: &mut Context<Self>) {
+        self.clear_previous_preview(cx);
+        self.zoom = 0;
+        self.request_preview(cx);
+    }
+
+    fn request_preview(&mut self, cx: &mut Context<Self>) {
         self.ticket += 1;
         self.editing = None;
         self.interaction.clear_selection();
@@ -853,7 +874,6 @@ impl Workspace {
         self.password = None;
         self.verifying = None;
         self.selected_block = None;
-        self.zoom = 0;
         self.preview_scroll.set_offset(point(px(0.), px(0.)));
         self.result_scroll.set_offset(point(px(0.), px(0.)));
         if let Some(e) = self.current() {
@@ -1354,7 +1374,11 @@ impl Workspace {
                     let next = e.number.saturating_add_signed(delta).clamp(1, e.count);
                     if next != e.number {
                         e.number = next;
-                        self.repreview(cx);
+                        // Rapid turns keep the last completed page until the latest reply.
+                        if let Some(old) = self.preview.take() {
+                            self.previous_preview = Some(old);
+                        }
+                        self.request_preview(cx);
                     }
                 }
             }
@@ -1389,7 +1413,7 @@ impl Workspace {
                 self.preview_scroll.set_offset(point(px(0.), px(0.)));
             }
             Zoom(delta) => {
-                if let Some(p) = &self.preview {
+                if let Some(p) = self.displayed_preview() {
                     let current = if self.zoom == 0 {
                         (self.preview_size.0 * 100. / p.width as f32).round() as i32
                     } else {

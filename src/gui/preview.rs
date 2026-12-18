@@ -215,7 +215,7 @@ impl Workspace {
     }
 
     fn paper(&self, w: f32, h: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(original) = &self.preview else {
+        let Some(original) = self.displayed_preview() else {
             return div().into_any_element();
         };
         let mut paper = div()
@@ -230,6 +230,9 @@ impl Workspace {
                     .size_full()
                     .object_fit(gpui::ObjectFit::Fill),
             );
+        if self.preview.is_none() {
+            return paper.into_any_element();
+        }
         if let Some(page) = self.page()
             && self.boxes != Boxes::Off
         {
@@ -297,11 +300,12 @@ impl Workspace {
 
     pub fn preview_panel(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let pal = self.ui.theme.palette();
-        let has = self.preview.is_some();
+        let displayed = self.displayed_preview();
+        let has = displayed.is_some();
         let (number, count) = self.current().map_or((0, 0), |e| (e.number, e.count));
         let (mut w, mut h, mut percent) = (0., 0., 0);
         let (vw, vh) = ((width - 41.).max(10.), (height - 40.).max(10.));
-        if let Some(p) = &self.preview {
+        if let Some(p) = displayed {
             let ratio = if self.zoom == 0 {
                 (vw / p.width as f32).min(vh / p.height as f32).min(1.)
             } else {

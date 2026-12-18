@@ -845,3 +845,42 @@ fn automatic_colors_paint_the_result_without_the_original_underneath() -> Result
     assert!(paper > 1000 && ink > 50, "paper={paper}, ink={ink}, area={area:?}");
     Ok(())
 }
+
+#[test]
+fn page_turn_keeps_last_raster_until_replacement() -> Result<()> {
+    use super::{state::Entry, worker};
+    let _serial = RENDER.lock().unwrap();
+    let mut cx = context();
+    let root = tempfile::tempdir()?;
+    let assets = Assets::new(Some(root.path().to_owned()))?;
+    let handle = cx.open_window(size(px(1100.), px(700.)), |w, cx| {
+        cx.new(|cx| Workspace::with_config(assets, root.path().to_owned(), vec![], w, cx))
+    })?;
+    handle.update(&mut cx, |s, w, cx| {
+        let mut entry = Entry::new(root.path().join("pages.pdf"));
+        entry.count = 3;
+        s.entries.push(entry);
+        let image = worker::texture(image::RgbImage::new(100, 150));
+        s.preview = Some(worker::Preview {
+            width: 100,
+            height: 150,
+            count: 3,
+            colors: Default::default(),
+            image: image.clone(),
+        });
+        s.zoom = 125;
+        for number in [2, 3] {
+            s.act(Action::Page(1), w, cx);
+            assert_eq!(s.entries[0].number, number);
+            assert!(s.preview.is_none());
+            let displayed = s.displayed_preview().unwrap();
+            assert!(Arc::ptr_eq(&displayed.image, &image));
+            assert_eq!((displayed.width, displayed.height), (100, 150));
+            assert_eq!(s.zoom, 125);
+        }
+        s.act(Action::CloseAll, w, cx);
+        assert!(s.displayed_preview().is_none());
+        assert_eq!(s.zoom, 0);
+    })?;
+    Ok(())
+}
