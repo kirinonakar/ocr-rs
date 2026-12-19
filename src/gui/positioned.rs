@@ -5,7 +5,7 @@ use super::{
     components::*,
     interaction::{Handle, Pane},
     rich::Formula,
-    state::{Action, Workspace},
+    state::{Action, Menu, Workspace},
 };
 use gpui::{
     App, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, TextAlign, TextRun,
@@ -415,6 +415,7 @@ impl Workspace {
                     handles.push(
                         div()
                             .id(("block-handle", index * 8 + slot))
+                            .on_click(|_, _, cx| cx.stop_propagation())
                             .absolute()
                             .left(px(hx * sx - HANDLE * 0.5))
                             .top(px(hy * sy - HANDLE * 0.5))
@@ -437,6 +438,28 @@ impl Workspace {
                 div()
                     .id(("layout-item", index))
                     .cursor_pointer()
+                    .when(self.selected_block == Some(index) && self.busy.is_none(), |d| {
+                        d.cursor_grab().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                this.begin_resize(index, number, Handle::Move, quad, e.position, cx);
+                            }),
+                        )
+                    })
+                    .when(self.busy.is_none(), |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let menu = Menu::HtmlBlock {
+                                    index,
+                                    x: f32::from(e.position.x) as u32,
+                                    y: f32::from(e.position.y) as u32,
+                                };
+                                this.act(Action::Toggle(menu), window, cx);
+                            }),
+                        )
+                    })
                     .on_click(
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             cx.stop_propagation();
@@ -530,6 +553,9 @@ impl Workspace {
             .children(handles);
         let content = div()
             .id("positioned")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.act(Action::ClearBlock, window, cx);
+            }))
             .flex_1()
             .min_h(px(0.))
             .overflow_scroll()

@@ -636,6 +636,16 @@ impl Workspace {
                         ))
                     })
             }
+            Menu::HtmlBlock { index, x, y } => base
+                .w(px(148.))
+                .left(px((x as f32).min(w - 156.).max(0.)))
+                .top(px((y as f32).min(h - 98.).max(0.)))
+                .child(item(
+                    pal, Action::EditBlock(index), tr("편집", "Edit"), Icon::Pen, false, cx,
+                ))
+                .child(item(
+                    pal, Action::DeleteBlock(index), tr("삭제", "Delete"), Icon::Trash, false, cx,
+                )),
             Menu::FileTab { index, x } => {
                 let actions = [
                     (TabGroup::Right, Icon::Right, tr("오른쪽 탭 닫기", "Close tabs to the right")),
@@ -987,7 +997,14 @@ impl Workspace {
                     .occlude()
                     .when(modal, |d| d.bg(rgba(0x17263f4d)))
                     .on_click(
-                        cx.listener(|this, _, window, cx| this.act(Action::Dismiss, window, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            let action = if matches!(which, Menu::HtmlBlock { .. }) {
+                                Action::ClearBlock
+                            } else {
+                                Action::Dismiss
+                            };
+                            this.act(action, window, cx);
+                        }),
                     ),
             )
             .child(panel)

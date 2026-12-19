@@ -773,11 +773,9 @@ fn toggle_translates_existing_results_without_source_files() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn automatic_colors_paint_the_result_without_the_original_underneath() -> Result<()> {
+fn html_fixture() -> Result<(HeadlessAppContext, WindowHandle<Workspace>, tempfile::TempDir)> {
     use super::{state::Entry, worker};
     use ocr_rs::{Block, Document, Line, Page, Quad};
-    let _serial = RENDER.lock().unwrap();
     let mut cx = context();
     let root = tempfile::tempdir()?;
     let assets = Assets::new(Some(root.path().to_owned()))?;
@@ -830,6 +828,83 @@ fn automatic_colors_paint_the_result_without_the_original_underneath() -> Result
         s.options.auto_background = true;
         cx.notify();
     })?;
+    Ok((cx, handle, root))
+}
+
+#[test]
+fn html_block_menu_move_and_deselect() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let (mut cx, handle, _root) = html_fixture()?;
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+    let area = handle.update(&mut cx, |s, _, _| s.interaction.result_paper.get())?;
+    let at = |x, y| area.origin + point(area.size.width * x, area.size.height * y);
+    let inside = at(0.3, 0.3);
+    let blank = at(0.1, 0.9);
+    let click = |cx: &mut HeadlessAppContext, position, button| -> Result<()> {
+        for event in [
+            PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+            PlatformInput::MouseDown(MouseDownEvent { position, button, click_count: 1, ..Default::default() }),
+            PlatformInput::MouseUp(MouseUpEvent { position, button, click_count: 1, ..Default::default() }),
+        ] {
+            cx.update_window(handle.into(), |_, w, cx| w.dispatch_event(event, cx))?;
+        }
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+        Ok(())
+    };
+    click(&mut cx, inside, MouseButton::Left)?;
+    handle.update(&mut cx, |s, _, _| assert_eq!(s.selected_block, Some(0)))?;
+    drag(&mut cx, handle, inside, at(0.4, 0.5))?;
+    handle.update(&mut cx, |s, w, cx| {
+        let block = &s.page().unwrap().blocks[0];
+        assert_eq!(block.quad, block.lines[0].quad);
+        for (actual, expected) in block.quad.bounds().into_iter().zip([56., 52., 356., 132.]) {
+            assert!((actual - expected).abs() < 0.01, "{actual} vs {expected}");
+        }
+        s.act(Action::Undo, w, cx);
+        assert_eq!(s.page().unwrap().blocks[0].quad.bounds(), [20., 20., 320., 100.]);
+    })?;
+    click(&mut cx, inside, MouseButton::Left)?;
+    drag(&mut cx, handle, inside, at(0.9, 0.9))?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert_eq!(s.page().unwrap().blocks[0].quad.bounds(), [60., 80., 360., 160.]);
+        s.act(Action::Undo, w, cx);
+    })?;
+    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+    click(&mut cx, inside, MouseButton::Left)?;
+    drag(&mut cx, handle, at(320. / 360., 100. / 160.), at(0.75, 0.5))?;
+    handle.update(&mut cx, |s, w, cx| {
+        let [x, y, r, b] = s.page().unwrap().blocks[0].quad.bounds();
+        assert_eq!([x, y], [20., 20.]);
+        assert!((r - 270.).abs() < 0.01 && (b - 80.).abs() < 0.01);
+        s.act(Action::Undo, w, cx);
+    })?;
+    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+    click(&mut cx, inside, MouseButton::Left)?;
+    click(&mut cx, blank, MouseButton::Left)?;
+    handle.update(&mut cx, |s, _, _| assert!(s.selected_block.is_none()))?;
+    click(&mut cx, inside, MouseButton::Right)?;
+    handle.update(&mut cx, |s, _, _| {
+        assert!(matches!(s.menu, Some(Menu::HtmlBlock { index: 0, .. })));
+        assert_eq!(s.selected_block, Some(0));
+    })?;
+    click(&mut cx, inside + point(px(32.), px(64.)), MouseButton::Left)?;
+    handle.update(&mut cx, |s, w, cx| {
+        assert!(s.page().unwrap().blocks.is_empty());
+        s.act(Action::Undo, w, cx);
+    })?;
+    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))?;
+    click(&mut cx, inside, MouseButton::Right)?;
+    click(&mut cx, inside + point(px(32.), px(24.)), MouseButton::Left)?;
+    handle.update(&mut cx, |s, _, _| assert!(s.editing.is_some()))?;
+    Ok(())
+}
+
+#[test]
+fn automatic_colors_paint_the_result_without_the_original_underneath() -> Result<()> {
+    let _serial = RENDER.lock().unwrap();
+    let (mut cx, handle, _root) = html_fixture()?;
     render(&mut cx, handle, "automatic-colors")?;
     let area = handle.update(&mut cx, |s, _, _| s.interaction.result_paper.get())?;
     let frame = cx.capture_screenshot(handle.into())?;

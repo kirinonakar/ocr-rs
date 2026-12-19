@@ -15,9 +15,10 @@ pub enum Pane {
     Results,
 }
 
-/// Which edge or corner of a block box is being dragged.
+/// Drag the entire block or one of its edges or corners.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Handle {
+    Move,
     Nw,
     N,
     Ne,
@@ -33,8 +34,9 @@ pub struct Resize {
     index: usize,
     number: usize,
     handle: Handle,
-    /// Pointer position of the previous move, in page coordinates.
+    /// Pointer position at drag start, in page coordinates.
     origin: [f32; 2],
+    started: bool,
     initial: Quad,
     quad: Quad,
 }
@@ -281,7 +283,7 @@ impl Workspace {
         ])
     }
 
-    /// Start dragging a resize handle of the selected block.
+    /// Start dragging the selected block or a resize handle.
     pub fn begin_resize(
         &mut self,
         index: usize,
@@ -297,26 +299,19 @@ impl Workspace {
         let Some(origin) = self.result_position(at) else {
             return;
         };
-        // Snapshot the page so a resize can be undone with Ctrl+Z.
-        if let Some(entry) = self.entries.get_mut(self.selected) {
-            let snapshot = entry
-                .doc
-                .as_ref()
-                .and_then(|doc| doc.pages.iter().find(|p| p.number == number).cloned());
-            if let Some(page) = snapshot {
-                entry.undo = Some((number, page));
-            }
-        }
         self.interaction.selection = None;
         self.interaction.resize = Some(Resize {
             index,
             number,
             handle,
             origin,
+            started: false,
             initial: quad,
             quad,
         });
-        cx.stop_propagation();
+        if handle != Handle::Move {
+            cx.stop_propagation();
+        }
         cx.notify();
     }
 
@@ -327,19 +322,12 @@ impl Workspace {
         let Some(pos) = self.result_position(e.position) else {
             return;
         };
-        // Apply only the delta since the previous move, so the edge stays
-        // under the pointer instead of accumulating the whole drag each time.
-        let moved = Resize {
-            origin: pos,
-            ..resize
-        };
-        self.interaction.resize = Some(moved);
         let (pw, ph) = match self.page() {
             Some(page) => (page.width as f32, page.height as f32),
             None => return,
         };
         const MIN: f32 = 8.;
-        let [mut left, mut top, mut right, mut bottom] = resize.quad.bounds();
+        let [mut left, mut top, mut right, mut bottom] = resize.initial.bounds();
         let dx = pos[0] - resize.origin[0];
         let dy = pos[1] - resize.origin[1];
         if matches!(resize.handle, Handle::Nw | Handle::W | Handle::Sw) {
@@ -354,13 +342,29 @@ impl Workspace {
         if matches!(resize.handle, Handle::Sw | Handle::S | Handle::Se) {
             bottom = (bottom + dy).clamp((top + MIN).min(ph), ph);
         }
-        let next = Quad::rect(left, top, right - left, bottom - top);
+        let offset = (resize.handle == Handle::Move).then(|| {
+            (
+                dx.clamp(-left.max(0.), (pw - right).max(0.)),
+                dy.clamp(-top.max(0.), (ph - bottom).max(0.)),
+            )
+        });
+        let next = match offset {
+            Some((dx, dy)) => shifted(resize.initial, dx, dy),
+            None => Quad::rect(left, top, right - left, bottom - top),
+        };
         if next == resize.quad {
             return;
         }
         let Some(entry) = self.entries.get_mut(self.selected) else {
             return;
         };
+        // A click or double-click must not replace the last undo record.
+        if !resize.started {
+            let Some(page) = entry.page().filter(|p| p.number == resize.number) else {
+                return;
+            };
+            entry.undo = Some((resize.number, page.clone()));
+        }
         entry.invalidate_translation();
         let Some(doc) = &mut entry.doc else {
             return;
@@ -384,10 +388,16 @@ impl Workspace {
         let Some(source) = snapshot.blocks.get(resize.index) else {
             return;
         };
-        scale_block(block, source, resize.initial, next, translated);
+        if let Some((dx, dy)) = offset {
+            block.quad = shifted(source.quad, dx, dy);
+            map_contents(block, source, |q| shifted(q, dx, dy));
+        } else {
+            scale_block(block, source, resize.initial, next, translated);
+        }
         self.interaction.resize = Some(Resize {
             quad: next,
-            ..moved
+            started: true,
+            ..resize
         });
         cx.notify();
     }
@@ -596,6 +606,10 @@ fn fit_axis(lines: &mut [[f32; 4]], axis: usize, old: [f32; 2], new: [f32; 2]) {
     }
 }
 
+fn shifted(quad: Quad, dx: f32, dy: f32) -> Quad {
+    Quad(quad.0.map(|[x, y]| [x + dx, y + dy]))
+}
+
 fn scale_block(block: &mut Block, source: &Block, old: Quad, new: Quad, translated: bool) {
     let [ol, ot, or, ob] = old.bounds();
     let [nl, nt, nr, nb] = new.bounds();
@@ -627,6 +641,10 @@ fn scale_block(block: &mut Block, source: &Block, old: Quad, new: Quad, translat
             (b - y) * sy,
         )
     };
+    map_contents(block, source, map);
+}
+
+fn map_contents(block: &mut Block, source: &Block, map: impl Fn(Quad) -> Quad) {
     for (bar, original) in block.bars.iter_mut().zip(&source.bars) {
         bar.quad = map(original.quad);
     }

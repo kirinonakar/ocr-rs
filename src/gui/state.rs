@@ -64,6 +64,7 @@ pub enum Menu {
     Batch,
     Files,
     FileTab { index: usize, x: u32 },
+    HtmlBlock { index: usize, x: u32, y: u32 },
     Interface,
     Region,
     Fonts,
@@ -1335,6 +1336,9 @@ impl Workspace {
             }
             Toggle(which) => {
                 if menu != Some(which) {
+                    if let Menu::HtmlBlock { index, .. } = which {
+                        self.select_block(index, false);
+                    }
                     self.menu = Some(which);
                 }
             }
