@@ -41,7 +41,7 @@ pub enum Event {
     Status(String),
     Preview(usize, Result<Preview>),
     Files(Vec<PathBuf>),
-    Start(usize),
+    Start(usize, usize, usize), // tab index, current job, total jobs
     Page(usize, Document),
     TranslatedPage(usize, Page),
     Result(usize, Result<Arc<Document>>),
@@ -209,7 +209,7 @@ pub enum Work {
     Install(Assets),
     Recognize {
         settings: Settings,
-        files: Vec<Input>,
+        files: Vec<(usize, Input)>,
         output: Option<(PathBuf, Vec<Format>)>,
     },
     Correct {
@@ -592,7 +592,7 @@ impl Work {
                 let start = Instant::now();
                 let paths = files
                     .iter()
-                    .map(|input| input.path.clone())
+                    .map(|(_, input)| input.path.clone())
                     .collect::<Vec<_>>();
                 let jobs = if let Some((dir, formats)) = &output {
                     batch::plan(&paths, formats, Some(dir), false)?
@@ -603,7 +603,7 @@ impl Work {
                 let mut pages = 0;
                 let mut warnings = 0;
                 let mut reused = 0;
-                for (i, (input, job)) in files.into_iter().zip(&jobs).enumerate() {
+                for (position, ((i, input), job)) in files.into_iter().zip(&jobs).enumerate() {
                     control.check()?;
                     let doc = if let Some(doc) = input
                         .full_document()
@@ -613,7 +613,7 @@ impl Work {
                         doc.clone()
                     } else {
                         events
-                            .send(Event::Start(i))
+                            .send(Event::Start(i, position + 1, jobs.len()))
                             .ok()
                             .context(tr("종료됨", "Closed"))?;
                         let result = protect(|| {
@@ -824,8 +824,8 @@ mod tests {
         // No OCR engine and no source files. Only the pending document should
         // try translation, which must fail without the optional model.
         let result = work(vec![
-            file("ready.pdf", settings.translate.clone()),
-            file("pending.pdf", None),
+            (0, file("ready.pdf", settings.translate.clone())),
+            (3, file("pending.pdf", None)),
         ])
         .run(None, Some(&assets), &mut None, &Control::default(), &tx);
         assert!(
@@ -836,9 +836,9 @@ mod tests {
         );
         assert!(dir.path().join("ready.ocr.json").is_file());
         assert!(!dir.path().join("pending.ocr.json").exists());
-        assert!(matches!(rx.try_recv(), Ok(Event::Start(1))));
-        assert!(matches!(rx.try_recv(), Ok(Event::Result(1, Err(_)))));
-        let summary = work(vec![file("cached.pdf", settings.translate.clone())]).run(
+        assert!(matches!(rx.try_recv(), Ok(Event::Start(3, 2, 2))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Result(3, Err(_)))));
+        let summary = work(vec![(0, file("cached.pdf", settings.translate.clone()))]).run(
             None,
             None,
             &mut None,

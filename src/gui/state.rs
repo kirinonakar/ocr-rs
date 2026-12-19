@@ -190,6 +190,22 @@ pub struct Entry {
     pub undo: Option<(usize, Page)>,
 }
 
+fn recognition_inputs(
+    entries: &[Entry],
+    selected: usize,
+    target: Option<Target>,
+    language: Option<&LanguageTarget>,
+    reuse: bool,
+) -> Vec<(usize, Input)> {
+    let force = matches!(target, Some(Target::Document | Target::All));
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| target != Some(Target::Document) || *i == selected)
+        .map(|(i, entry)| (i, entry.input(language, reuse, force)))
+        .collect()
+}
+
 impl Entry {
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -695,7 +711,7 @@ impl Workspace {
                 self.selected = first.unwrap_or(0);
                 self.repreview(cx);
             }
-            Event::Start(i) => {
+            Event::Start(i, current, total) => {
                 if let Some(e) = self.entries.get_mut(i) {
                     e.running = true;
                     e.error = None;
@@ -704,7 +720,7 @@ impl Workspace {
                         self.selected_block = None;
                     }
                 }
-                self.progress = Some((i + 1, self.entries.len()));
+                self.progress = Some((current, total));
             }
             Event::Page(i, p) => {
                 if let Some(e) = self.entries.get_mut(i) {
@@ -964,21 +980,15 @@ impl Workspace {
             .to_owned();
             return;
         }
-        let files: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let force = target.is_some_and(|t| match t {
-                    Target::All => true,
-                    Target::Document => i == self.selected,
-                    Target::Page => false,
-                });
-                e.input(self.settings.translate.as_ref(), reuse, force)
-            })
-            .collect();
+        let files = recognition_inputs(
+            &self.entries,
+            self.selected,
+            target,
+            self.settings.translate.as_ref(),
+            reuse,
+        );
         if (!self.ready || self.model_error.is_some())
-            && files.iter().any(|f| f.full_document().is_none())
+            && files.iter().any(|(_, f)| f.full_document().is_none())
         {
             self.menu = Some(Menu::Models);
             return;
@@ -1768,6 +1778,27 @@ mod tests {
                 warnings: vec![],
             }],
         }
+    }
+
+    #[test]
+    fn rerun_document_only_queues_selected_tab_even_with_pending_neighbors() {
+        let mut entries =
+            ["pending.pdf", "document.pdf", "partial.pdf"].map(|path| Entry::new(path.into()));
+        entries[1].receive_page(page(1));
+        entries[1].receive_page(page(2));
+        entries[2].receive_page(page(1));
+        let files = recognition_inputs(&entries, 1, Some(Target::Document), None, true);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, 1);
+        assert_eq!(files[0].1.path, entries[1].path);
+        assert!(files[0].1.cached.is_none());
+
+        let all = recognition_inputs(&entries, 1, Some(Target::All), None, true);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|(_, input)| input.cached.is_none()));
+        let normal = recognition_inputs(&entries, 1, None, None, true);
+        assert_eq!(normal.len(), 3);
+        assert!(normal[1].1.full_document().is_some());
     }
 
     #[test]
